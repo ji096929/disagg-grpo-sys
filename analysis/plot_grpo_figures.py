@@ -280,7 +280,7 @@ def plot_fig2_grpo_e2e_and_bubble() -> None:
     t_cols = [C_SLATE, C_GRAY, C_BLUE, C_BLUE, C_TEAL, C_NAVY]
     bars_t = ax_b2.bar(x, e2e_toks, width=0.56, color=t_cols, edgecolor="white")
     for bi, v in zip(bars_t, e2e_toks):
-        ax_b2.text(bi.get_x() + bi.get_width() / 2, v + 5.5, f"{v:.1f}", ha="center", va="bottom", fontsize=8.1, fontweight="bold", color="#1E293B")
+        ax_b2.text(bi.get_x() + bi.get_width() / 2, v + 5.5, f"{v:.2f}", ha="center", va="bottom", fontsize=7.8, fontweight="bold", color="#1E293B")
     ax_b2.annotate(
         f"6P+2T 匹配推理重负载\n峰值 {max(e2e_toks):.2f} tok/s (+{(max(e2e_toks)/e2e_toks[0]-1)*100:.1f}%)",
         xy=(4, e2e_toks[4] + 34),
@@ -350,12 +350,16 @@ def plot_fig3_gsm8k_reward_and_fsdp_fix() -> None:
     ax1.set_ylim(0.32, 1.25)
     ax1.set_title("(a) 六组 36 层 Qwen3-8B 真实 GSM8K 5 步奖励轨迹")
     ax1.legend(loc="lower left", fontsize=7.9, ncol=2, frameon=True)
+    def _fmt_sci(val: float) -> str:
+        mant, exp = f"{val:.2e}".split("e")
+        return f"{mant}e{int(exp)}"
+
     ax1.text(
         0.98,
         0.96,
         f"全部 30 步数值核验通过：\n"
         f"• 均准确率：{min(all_accs):.1f}%–{max(all_accs):.1f}%\n"
-        f"• KL 散度：{min(all_kls):.1e}–{max(all_kls):.1e}\n"
+        f"• KL 散度：[{_fmt_sci(min(all_kls))}, {_fmt_sci(max(all_kls))}]\n"
         f"• 权重热同步误差：0.0 (位级精确)",
         transform=ax1.transAxes,
         ha="right",

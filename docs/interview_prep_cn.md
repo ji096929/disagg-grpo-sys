@@ -11,7 +11,7 @@
 **Disagg-GRPO-Sys：双 PCIe 5.0 Switch 8 卡集群上的训推分离 GRPO 后训练系统**（个人项目，已开源 GitHub）
 *技术栈：PyTorch 2.11 / FSDP2 / MCCL / GRPO / Partial Rollout / Varlen Packing（8×MTT S4000，无 NVLink/MTLink）*
 
-- **拓扑感知训推分离架构与零气泡 Partial Rollout 调度**：在 8×MTT S4000（4+4 双 PCIe 5.0 Switch，同域 `40.5 GB/s` / 跨 Switch `16.2 GB/s`）上基于真实 **36 层 Qwen3-8B** 与 **GSM8K** 题库完整实现 `colocated`、`disagg_4p4t`、`disagg_6p2t` 三种 8 卡 GRPO 编排与 `Bulk-Sync` vs `Partial Rollout`（预算截断 + 前缀保留续写 + 空闲槽位实时回填 + 组完整性守恒）；实测 `Partial Rollout` 将 Rollout 长尾气泡从 **`16.29%–27.46%` 彻底清零至 `0.00%`**；**`disagg_6p2t + partial_rollout`** 将 15.62 s FSDP2 训练完全异步掩盖于 25.87 s Rollout 内，端到端单步耗时由 `40.52 s` 压降至 **`27.95 s`（`-31.0%`）**，`6P+2T` 有效吞吐达 **`292.85 / 283.45 tok/s`**（30 步真实 GSM8K 规则准确率 `69.4%–76.8%`、`KL ≈ 2.3e-4..3.9e-4`、全有限收敛）。
+- **拓扑感知训推分离架构与零气泡 Partial Rollout 调度**：在 8×MTT S4000（4+4 双 PCIe 5.0 Switch，同域 `40.5 GB/s` / 跨 Switch `16.2 GB/s`）上基于真实 **36 层 Qwen3-8B** 与 **GSM8K** 题库完整实现 `colocated`、`disagg_4p4t`、`disagg_6p2t` 三种 8 卡 GRPO 编排与 `Bulk-Sync` vs `Partial Rollout`（预算截断 + 前缀保留续写 + 空闲槽位实时回填 + 组完整性守恒）；实测 `Partial Rollout` 将 Rollout 长尾气泡从 **`16.29%–27.46%` 彻底清零至 `0.00%`**；**`disagg_6p2t + partial_rollout`** 将 15.62 s FSDP2 训练完全异步掩盖于 25.87 s Rollout 内，端到端单步耗时由 `40.52 s` 压降至 **`27.95 s`（`-31.0%`）**，`6P+2T` 有效吞吐达 **`292.85 / 283.45 tok/s`**（30 步真实 GSM8K 规则准确率 `69.4%–76.8%`、`KL ∈ [2.35e-4, 3.91e-4]`、全有限收敛）。
 - **固定显存上限的分桶融合 MCCL 权重热同步**：针对 36 层 `Qwen3-8B` 全参（`15.26 GiB BF16`，399 张量，含 `1.16 GiB` 单张量词表层）设计自动大张量切片的 **256/512 MiB 分桶融合 MCCL Broadcast**；相较磁盘中转（`34.17 s`）提速 **`35.1×–35.2×`**（`973.8 / 969.8 ms`，打满跨 Switch 物理带宽 `15.67–15.73 GB/s`），峰值暂存显存由 `15.26 GiB`（逐张量 `1.16 GiB`）严格封顶至 **`256 MiB`（`-98.4%`）**，全 399 张量同步后位级核验 **`MaxAbsDiff = 0.0`**，端到端权重同步仅占步时 **`6.7%`**。
 - **Padding-Free 变长打包 $O(L)/O(L^2)$ 边界实证与 FSDP2 底层排障**：实现零跨文档泄露块对角因果注意力打包与 `greedy_tokens` / $\sum L_i^2$ `lpt_l2` 跨卡均衡，在 `128–2048` 长尾 CoT 上较常规右填充提速 **`2.15×–2.71×`**、显存降 **`-35.6%~-37.1%`**（数学等价 `LossDiff=0.0, MaxGradDiff=3.73e-9`），并诚实定位 `128–2048` 区间因 $O(L)$ MLP 主导导致 `greedy_tokens` 快于 `lpt_l2` 的工程拐点；同时定位修复 `disagg_6p2t` 2 卡 FSDP2 根单元合并 `embed_tokens + lm_head` 致 `4.64 GiB` 连续 FP32 ReduceScatter 缓冲 OOM 缺陷（独立 `fully_shard(model.embed_tokens)` 砍半至 **`2.32 GiB`**），叠加 `lm_head` 65536 词表分块规避 MTT S4000 `muBLAS` INT32 溢出。
 
@@ -39,7 +39,7 @@
 - **精准数据与作答**：
   1. **前缀守恒与组完整性约束**：在 `rollout_scheduler.py` 中，超过单步解码预算的未完成长序列不会丢弃，而是**保留全部已生成 token 与 KV/状态**暂停至下一轮续写，同时空闲槽位立刻回填新 prompt（消除尾部空转，实测气泡由 `16.29% / 27.46% / 22.21%` 降至 **`0.00%`**）；但送入 GRPO 优势计算时严格要求**凑齐同一个 prompt 的完整 `group_size=8` 条轨迹**，保证组内均值/标准差无偏。
   2. **Staleness 与 Off-Policy 重要性采样校正**：每条暂停续写的轨迹携带产生时的策略版本号 `policy_version`，调度器通过 **`max_staleness`** 上限拦截过度陈旧样本；同时在 `varlen_packer.py` 中保留完整的 **PPO-Clip 重要性比率** $r_t(\theta) = \exp(\log \pi_\theta - \log \pi_{\text{old}})$ 与无偏 **`k3` KL 惩罚**（$\exp(\Delta) - \Delta - 1$），使轻微 off-policy 样本天然处于 PPO 信任域裁剪保护之下。
-  3. **实证稳定性**：全 6 组 30 步真实 GSM8K 实测中，`partial_rollout` 的 5 步准确率（`69.4%–76.8%`）与 `bulk_sync`（`72.1%–75.4%`）保持同一稳健区间，`KL` 稳定在 `2.3e-4..3.9e-4`，零 NaN/零发散。
+  3. **实证稳定性**：全 6 组 30 步真实 GSM8K 实测中，`partial_rollout` 的 5 步准确率（`69.4%–76.8%`）与 `bulk_sync`（`72.1%–75.4%`）保持同一稳健区间，`KL` 稳定在 `[2.35e-4, 3.91e-4]`，零 NaN/零发散。
 
 ---
 
