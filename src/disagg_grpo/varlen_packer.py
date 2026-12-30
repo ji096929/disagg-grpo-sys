@@ -145,27 +145,122 @@ class PaddedBatch:
         )
 
 
+def calibrate_hybrid_cost_weights(
+    hidden_size: int,
+    intermediate_size: int,
+    num_heads: int,
+    num_kv_heads: int,
+    head_dim: int,
+    *,
+    include_backward: bool = True,
+    activation_checkpointing: bool = False,
+    causal: bool = True,
+    attn_roofline_factor: float = 1.0,
+) -> tuple[float, float]:
+    """根据 Transformer 单层第一性原理计算量（FLOPs）标定混合代价权重 `(alpha, beta)`。
+
+    代价模型：
+        C(L) = alpha * L + beta * L^2
+
+    其中单层（GQA + SwiGLU MLP，如 Qwen3-8B）前向 FLOPs（每次 MAC 计 2 FLOPs）为：
+    1. 线性投影与 MLP（按 token 数 L 线性增长）：
+       - Q 投影：2 * L * H * H_q
+       - K / V 投影：2 * L * H * H_kv * 2
+       - O 投影：2 * L * H_q * H
+       - SwiGLU MLP（gate / up / down 三矩阵）：3 * 2 * L * H * I
+       合计前向线性 FLOPs/token：
+         FLOPs_lin_fwd = 2 * (2 * H * H_q + 2 * H * H_kv + 3 * H * I)
+       （当 H_q == H，如 Qwen3-8B 中 32 * 128 == 4096 时，退化为 2 * (2 H^2 + 2 H * H_kv + 3 H * I)）
+
+    2. 因果自注意力（按 L^2 二次增长）：
+       - QK^T 与 PV 完整矩阵乘各占 2 * L^2 * H_q，非因果共 4 * L^2 * H_q；
+       - 因果下三角掩码取 0.5 因子 -> FLOPs_attn_fwd = 2 * H_q * L^2。
+
+    3. 训练步（前向 + 反向）系数：
+       - 常规反向：线性层 dX + dW 为 2.0x 前向（合计 3.0x）；
+         FlashAttention / SDPA 反向含 5 次矩阵乘约 2.5x 前向（合计 3.5x）。
+       - 开启激活重计算（Activation Checkpointing）时，额外重算 1 次前向：
+         线性合计 4.0x，注意力合计 4.5x。
+       - `attn_roofline_factor`（默认 1.0）用于吸收实测硬件上 SDPA 相对 GEMM 的
+         屋顶线效率折损（如 Math SDPA 或低利用率注意力内核相对大 GEMM 的耗时倍率）。
+
+    返回：
+        `(alpha, beta)`，单位为单层每 token / 每 token-pair 的等效训练 FLOPs。
+    """
+    if min(hidden_size, intermediate_size, num_heads, num_kv_heads, head_dim) <= 0:
+        raise ValueError("模型维度参数必须全部为正整数")
+    if attn_roofline_factor <= 0.0:
+        raise ValueError(f"attn_roofline_factor 必须 > 0，当前为 {attn_roofline_factor}")
+
+    h = float(hidden_size)
+    inter = float(intermediate_size)
+    h_q = float(num_heads * head_dim)
+    h_kv = float(num_kv_heads * head_dim)
+
+    fwd_linear_per_tok = 2.0 * (2.0 * h * h_q + 2.0 * h * h_kv + 3.0 * h * inter)
+    causal_scale = 0.5 if causal else 1.0
+    fwd_attn_per_tok2 = 4.0 * h_q * causal_scale
+
+    if not include_backward:
+        lin_mult = 1.0
+        attn_mult = 1.0
+    elif activation_checkpointing:
+        lin_mult = 4.0   # 1 fwd + 1 recompute + 2 bwd
+        attn_mult = 4.5  # 1 fwd + 1 recompute + 2.5 bwd
+    else:
+        lin_mult = 3.0   # 1 fwd + 2 bwd
+        attn_mult = 3.5  # 1 fwd + 2.5 bwd
+
+    alpha = lin_mult * fwd_linear_per_tok
+    beta = attn_mult * fwd_attn_per_tok2 * float(attn_roofline_factor)
+    return float(alpha), float(beta)
+
+
+# Qwen3-8B 默认解析混合代价权重缓存（H=4096, I=12288, Nh=32, Nkv=8, dh=128）
+DEFAULT_QWEN3_8B_HYBRID_WEIGHTS: tuple[float, float] = calibrate_hybrid_cost_weights(
+    hidden_size=4096,
+    intermediate_size=12288,
+    num_heads=32,
+    num_kv_heads=8,
+    head_dim=128,
+)
+
+
 def compute_sequence_cost(
     seq_len: int,
-    cost_mode: Literal["quadratic", "hybrid"] = "quadratic",
+    cost_mode: Literal["quadratic", "hybrid", "hybrid_cost"] = "quadratic",
     linear_weight: float = 0.0,
+    alpha: float | None = None,
+    beta: float | None = None,
 ) -> float:
-    """计算单条序列在 Transformer 训练步中的注意力二次代价模型。"""
-    l2 = float(seq_len) * float(seq_len)
+    """计算单条序列在 Transformer 训练步中的代价模型。
+
+    - `quadratic`：纯二次项 `L^2`；
+    - `hybrid`：兼容旧接口 `L^2 + linear_weight * L`；
+    - `hybrid_cost`：屋顶线标定混合代价 `alpha * L + beta * L^2`。
+    """
+    l = float(seq_len)
+    l2 = l * l
     if cost_mode == "quadratic":
         return l2
     if cost_mode == "hybrid":
-        return l2 + float(linear_weight) * float(seq_len)
+        return l2 + float(linear_weight) * l
+    if cost_mode == "hybrid_cost":
+        a = DEFAULT_QWEN3_8B_HYBRID_WEIGHTS[0] if alpha is None else float(alpha)
+        b = DEFAULT_QWEN3_8B_HYBRID_WEIGHTS[1] if beta is None else float(beta)
+        return a * l + b * l2
     raise ValueError(f"未知 cost_mode: {cost_mode!r}")
 
 
 def assign_sequences_to_ranks(
     items: Sequence[SequenceItem],
     num_ranks: int,
-    strategy: Literal["naive_contiguous", "greedy_tokens", "lpt_l2"] = "lpt_l2",
-    cost_mode: Literal["quadratic", "hybrid"] = "quadratic",
+    strategy: Literal["naive_contiguous", "greedy_tokens", "lpt_l2", "hybrid_cost"] = "lpt_l2",
+    cost_mode: Literal["quadratic", "hybrid", "hybrid_cost"] = "quadratic",
     linear_weight: float = 0.0,
     max_tokens_per_rank: int | None = None,
+    alpha: float | None = None,
+    beta: float | None = None,
 ) -> list[list[SequenceItem]]:
     """将一批变长轨迹分配到 `num_ranks` 张训练卡。
 
@@ -174,6 +269,8 @@ def assign_sequences_to_ranks(
     - `greedy_tokens`：仅按当前卡的 token 总数 `sum(L_i)` 贪心分配到最轻卡（忽略注意力二次项）。
     - `lpt_l2`：LPT（Longest Processing Time First）按 `L_i^2` 降序排列，优先分配给当前
       `sum(L_i^2)`（相同则按 `sum(L_i)` 破平）最小的卡；可选 `max_tokens_per_rank` 显存上限约束。
+    - `hybrid_cost`：屋顶线自适应混合代价 LPT 装箱，最小化跨卡最大代价
+      `max_r sum_{i in r} (alpha * L_i + beta * L_i^2)`，兼顾短序列线性投影与长序列二次注意力。
     """
     if num_ranks <= 0:
         raise ValueError(f"num_ranks 必须 >= 1，当前为 {num_ranks}")
@@ -199,11 +296,20 @@ def assign_sequences_to_ranks(
             rank_toks[best_r] += item.total_len
         return buckets
 
-    if strategy == "lpt_l2":
+    if strategy in ("lpt_l2", "hybrid_cost"):
+        eff_mode: Literal["quadratic", "hybrid", "hybrid_cost"] = (
+            "hybrid_cost" if strategy == "hybrid_cost" else cost_mode
+        )
         ordered = sorted(
             items,
             key=lambda it: (
-                compute_sequence_cost(it.total_len, cost_mode=cost_mode, linear_weight=linear_weight),
+                compute_sequence_cost(
+                    it.total_len,
+                    cost_mode=eff_mode,
+                    linear_weight=linear_weight,
+                    alpha=alpha,
+                    beta=beta,
+                ),
                 it.total_len,
                 -it.sample_id,
             ),
@@ -213,7 +319,13 @@ def assign_sequences_to_ranks(
         rank_toks = [0] * num_ranks
 
         for item in ordered:
-            c = compute_sequence_cost(item.total_len, cost_mode=cost_mode, linear_weight=linear_weight)
+            c = compute_sequence_cost(
+                item.total_len,
+                cost_mode=eff_mode,
+                linear_weight=linear_weight,
+                alpha=alpha,
+                beta=beta,
+            )
             candidates = list(range(num_ranks))
             if max_tokens_per_rank is not None:
                 feasible = [r for r in candidates if rank_toks[r] + item.total_len <= max_tokens_per_rank]
@@ -226,6 +338,30 @@ def assign_sequences_to_ranks(
         return buckets
 
     raise ValueError(f"未知分配策略: {strategy!r}")
+
+
+def compute_hybrid_cost_metrics(
+    rank_assignments: Sequence[Sequence[SequenceItem]],
+    alpha: float,
+    beta: float,
+) -> dict[str, object]:
+    """按给定 `(alpha, beta)` 评估跨卡混合代价 `sum(alpha * L + beta * L^2)` 的均衡度。"""
+    num_ranks = len(rank_assignments)
+    per_rank_cost = [
+        sum(alpha * float(it.total_len) + beta * float(it.total_len * it.total_len) for it in bucket)
+        for bucket in rank_assignments
+    ]
+    mean_cost = sum(per_rank_cost) / max(num_ranks, 1)
+    max_cost = max(per_rank_cost) if per_rank_cost else 0.0
+    imb = (max_cost / mean_cost) if mean_cost > 0.0 else 1.0
+    return {
+        "alpha": float(alpha),
+        "beta": float(beta),
+        "per_rank_hybrid_cost": per_rank_cost,
+        "max_rank_hybrid_cost": max_cost,
+        "mean_rank_hybrid_cost": mean_cost,
+        "hybrid_imbalance_ratio": round(imb, 4),
+    }
 
 
 def pack_rank_items_into_microbatches(
@@ -525,14 +661,17 @@ def _compute_grpo_loss_core(
     clip_eps_high: float = 0.2,
     beta_kl: float = 0.04,
     reduction: Literal["token_mean", "seq_mean"] = "seq_mean",
+    is_clip_max: float | None = None,
 ) -> tuple[torch.Tensor, dict[str, float]]:
-    """GRPO PPO-Clip 代理目标 + 无偏 Schulman k3 KL 散度精确核算核心。"""
+    """GRPO PPO-Clip 代理目标（支持 Off-Policy IS 上界截断）+ 无偏 Schulman k3 KL 散度精确核算核心。"""
     mask_f = loss_mask.float()
     valid_tokens = mask_f.sum().clamp_min(1.0)
 
     # 在屏蔽位置将对数概率差置零，避免 exp 溢出污染反向梯度
     log_ratio = torch.where(loss_mask, policy_log_probs.float() - old_log_probs.float(), torch.zeros_like(mask_f))
-    ratio = torch.exp(log_ratio.clamp(min=-10.0, max=10.0))
+    raw_ratio = torch.exp(log_ratio.clamp(min=-10.0, max=10.0))
+    # Off-Policy Importance Sampling 上界保护：防止负优势离策略样本（A < 0 且 ratio >> 1）绕过 PPO min 引发梯度爆炸
+    ratio = raw_ratio.clamp(max=float(is_clip_max)) if is_clip_max is not None else raw_ratio
     clipped_ratio = torch.clamp(ratio, 1.0 - clip_eps_low, 1.0 + clip_eps_high)
 
     adv = advantages.float()
@@ -565,7 +704,7 @@ def _compute_grpo_loss_core(
         raise ValueError(f"未知 reduction 口径: {reduction!r}")
 
     with torch.no_grad():
-        is_clipped = ((ratio < (1.0 - clip_eps_low)) | (ratio > (1.0 + clip_eps_high))) & loss_mask
+        is_clipped = ((raw_ratio < (1.0 - clip_eps_low)) | (raw_ratio > (1.0 + clip_eps_high))) & loss_mask
         clip_frac = float(is_clipped.float().sum().item() / valid_tokens.item())
 
     stats = {
@@ -585,6 +724,7 @@ def compute_grpo_loss_packed(
     clip_eps_high: float = 0.2,
     beta_kl: float = 0.04,
     reduction: Literal["token_mean", "seq_mean"] = "seq_mean",
+    is_clip_max: float | None = None,
 ) -> tuple[torch.Tensor, dict[str, float]]:
     """对 Padding-Free `PackedBatch` 精确计算 per-token GRPO PPO-clip + k3 KL 损失。"""
     return _compute_grpo_loss_core(
@@ -599,6 +739,7 @@ def compute_grpo_loss_packed(
         clip_eps_high=clip_eps_high,
         beta_kl=beta_kl,
         reduction=reduction,
+        is_clip_max=is_clip_max,
     )
 
 
@@ -609,6 +750,7 @@ def compute_grpo_loss_padded(
     clip_eps_high: float = 0.2,
     beta_kl: float = 0.04,
     reduction: Literal["token_mean", "seq_mean"] = "seq_mean",
+    is_clip_max: float | None = None,
 ) -> tuple[torch.Tensor, dict[str, float]]:
     """对标准右填充 `PaddedBatch` 计算 GRPO PPO-clip + k3 KL 损失（等价性对照基线）。"""
     return _compute_grpo_loss_core(
@@ -623,4 +765,5 @@ def compute_grpo_loss_padded(
         clip_eps_high=clip_eps_high,
         beta_kl=beta_kl,
         reduction=reduction,
+        is_clip_max=is_clip_max,
     )

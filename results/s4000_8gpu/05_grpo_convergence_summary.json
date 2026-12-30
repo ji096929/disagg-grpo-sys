@@ -1,0 +1,71 @@
+{
+  "config": {
+    "task": "math",
+    "modes": [
+      "bulk_sync",
+      "partial_rollout"
+    ],
+    "topology": "disagg_4p4t",
+    "rollout_backend": "vllm",
+    "pack_strategy": "hybrid_cost",
+    "steps": 40,
+    "prompts_per_step": 16,
+    "group_size": 8,
+    "max_tokens": 1024,
+    "partial_budget": 256,
+    "max_staleness": 2,
+    "clip_eps": 0.2,
+    "is_clip_max": 2.0,
+    "beta_kl": 0.01,
+    "lr": 1e-06
+  },
+  "dataset_split": {
+    "split_source": "separate_files",
+    "train_path": "/root/autodl-tmp/phase4_project/datasets/math_train.jsonl",
+    "eval_path": "/root/autodl-tmp/phase4_project/datasets/math500/test.jsonl",
+    "num_train": 350,
+    "num_eval": 150,
+    "train_min_level": 3,
+    "eval_min_level": 1
+  },
+  "summaries": [
+    {
+      "mode": "bulk_sync",
+      "task": "math",
+      "topology": "disagg_4p4t",
+      "steps": 40,
+      "total_elapsed_s": 9295.14,
+      "mean_rollout_ms": 109312.62,
+      "mean_train_ms": 109813.53,
+      "mean_refit_ms": 2920.79,
+      "mean_bubble_ratio": 0.3819,
+      "mean_kl_div": 0.00098,
+      "mean_clip_frac": 0.0012,
+      "max_staleness_observed": 0,
+      "step0_eval_acc": 0.74,
+      "final_eval_acc": 0.74,
+      "eval_acc_delta": 0.0,
+      "step0_level_3_5_acc": 0.6337,
+      "final_level_3_5_acc": 0.6238
+    },
+    {
+      "mode": "partial_rollout",
+      "task": "math",
+      "topology": "disagg_4p4t",
+      "steps": 40,
+      "total_elapsed_s": 8888.76,
+      "mean_rollout_ms": 99076.11,
+      "mean_train_ms": 109780.48,
+      "mean_refit_ms": 2919.4,
+      "mean_bubble_ratio": 0.1335,
+      "mean_kl_div": 0.00124,
+      "mean_clip_frac": 0.0011,
+      "max_staleness_observed": 2,
+      "step0_eval_acc": 0.74,
+      "final_eval_acc": 0.7667,
+      "eval_acc_delta": 0.0267,
+      "step0_level_3_5_acc": 0.6337,
+      "final_level_3_5_acc": 0.6634
+    }
+  ]
+}

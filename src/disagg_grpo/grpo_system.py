@@ -533,12 +533,25 @@ class Qwen3GRPOModel(nn.Module):
         flat_h = hidden_states.reshape(-1, hidden_states.shape[-1])
         flat_t = target_ids.reshape(-1)
         n_tok = flat_h.shape[0]
+        use_ckpt = bool(self.use_activation_checkpointing and self.training and flat_h.requires_grad)
+        lm_w = self.lm_head.weight
+        vocab_chunk = self.cfg.lm_head_vocab_chunk
+
+        def _chunk_logp(h_c: torch.Tensor, w: torch.Tensor, t_c: torch.Tensor) -> torch.Tensor:
+            if w.shape[0] > vocab_chunk:
+                logits_c = torch.cat([F.linear(h_c, wc) for wc in w.split(vocab_chunk, dim=0)], dim=-1).float()
+            else:
+                logits_c = F.linear(h_c, w).float()
+            logp_c = F.log_softmax(logits_c, dim=-1)
+            return logp_c.gather(dim=-1, index=t_c.unsqueeze(-1)).squeeze(-1)
+
         out_chunks: list[torch.Tensor] = []
         for s in range(0, n_tok, token_chunk_size):
             e = min(s + token_chunk_size, n_tok)
-            logits_c = self._lm_head_linear_safe(flat_h[s:e]).float()
-            logp_c = F.log_softmax(logits_c, dim=-1)
-            picked = logp_c.gather(dim=-1, index=flat_t[s:e].unsqueeze(-1)).squeeze(-1)
+            if use_ckpt:
+                picked = activation_checkpoint(_chunk_logp, flat_h[s:e], lm_w, flat_t[s:e], use_reentrant=False)
+            else:
+                picked = _chunk_logp(flat_h[s:e], lm_w, flat_t[s:e])
             out_chunks.append(picked)
         return torch.cat(out_chunks, dim=0).reshape(orig_shape)
 

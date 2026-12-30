@@ -1,8 +1,8 @@
-# disagg-grpo-sys：面向双 PCIe 5.0 Switch 8 卡拓扑的训推分离 GRPO 系统
+# disagg-grpo-sys：面向双 PCIe 5.0 Switch 8 卡拓扑的活体双引擎训推分离 GRPO 系统
 
-面向单机 **8×MTT S4000（4+4 双 PCIe 5.0 Switch，同 Switch 4 卡高速域 MPB `40.5 GB/s`，跨 Switch `16.2 GB/s`，无 NVLink/MTLink）** 与通用多卡 GPU 集群的 **36 层全量 Qwen3-8B 训推分离 GRPO（Group Relative Policy Optimization）强化学习后训练系统**。
+面向单机 **8×MTT S4000（4+4 双 PCIe 5.0 Switch，同 Switch 4 卡高速域 MPB `40.5 GB/s`，跨 Switch `16.2 GB/s`，无 NVLink/MTLink）** 与通用多卡 GPU 集群的 **36 层全量 Qwen3-8B 活体双引擎（`vLLM V1 + FSDP2`）训推分离 GRPO（Group Relative Policy Optimization）强化学习后训练系统**。
 
-本项目围绕长思维链（CoT）强化学习后训练中的三大核心系统瓶颈——**跨进程 15.26 GiB 全参权重热同步**、**长尾变长 CoT 打包与负载均衡**、**Rollout 长尾气泡与训推配比失衡**——提供端到端可复现实现、严格数学/位级等价性校验以及全量真机消融评测。全部数据均基于真实 **36 层 Qwen3-8B 权重** 与真实 **GSM8K `train.jsonl`** 题目在 8×MTT S4000 上实测产生，并沉淀完整 8 卡 Perfetto Trace（`grpo_4p4t_partial.trace.json.gz`）。
+本项目历经 **Phase 3 原生框架闭环** 到 **Phase 4 生产级活体双引擎（`vLLM 0.29.1 V1` + `PyTorch FSDP2`）升级**，围绕长思维链（CoT）强化学习后训练的四大核心系统瓶颈——**跨引擎 15.26 GiB 全参零磁盘 MCCL 权重热同步**、**1K–8K 跨区间变长 CoT Roofline 混合代价打包**、**Rollout 长尾气泡与训推配比失衡**、**真实数学推理离策略 GRPO 长程收敛**——提供端到端可复现实现、严格数学/位级等价性校验以及全量真机消融评测。全部数据均基于真实 **36 层 Qwen3-8B 权重** 与官方 **GSM8K / `hendrycks_math`（Level 3–5）+ 固定 150 题 `MATH-500` 留出集** 在 8×MTT S4000 上实测产生，沉淀 **6 张 220-DPI 中文分析图** 与完整 8 卡 Perfetto Trace（`grpo_4p4t_partial.trace.json.gz`）。
 
 ---
 
@@ -10,10 +10,12 @@
 
 | 实验维度 | 关键实测结论（全部严格对齐 `results/s4000_8gpu/` 原始数据） | 原始证据 |
 | :--- | :--- | :--- |
-| **15.26 GiB 全参权重热同步** | 36 层 `Qwen3-8B`（399 张量，15.26 GiB BF16）：磁盘中转 `34.17 s`（暂存 `15.26 GiB`）→ 逐张量 MCCL `950.8 ms`（`16.05 GB/s`，暂存 `1.16 GiB`）→ **256/512 MiB 分桶融合 MCCL `973.8 / 969.8 ms`（`35.1×–35.2×` 提速**，`15.67–15.73 GB/s`），峰值暂存显存封顶 **`256 MiB`（`-98.4%`）**，全 399 张量 **`MaxAbsDiff = 0.0`（位级一致）** | [01_weight_sync.csv](results/s4000_8gpu/01_weight_sync.csv) / [01_weight_sync.json](results/s4000_8gpu/01_weight_sync.json) |
-| **长尾 CoT（128–2048）变长打包** | 12 层 8 卡 64 条长尾序列：`padded` `7,028.6 ms`（`5,441.9 tok/s`，`21.41 GiB`）→ **`greedy_tokens` `2,598.0 ms`（`2.71×` 提速，`14,722.7 tok/s`，`13.79 GiB`）** / **`lpt_l2` `3,269.1 ms`（`2.15×` 提速，`13.46 GiB`，显存降 `-37.1%`）**；数学等价 **`LossDiff = 0.0, MaxGradDiff = 3.73e-9`**；诚实实证 `128–2048` 区间 $O(L)$ MLP 主导导致 `greedy_tokens` 快于 `lpt_l2`，而 `lpt_l2` 将 $\sum L_i^2$ 不均衡度由 `1.76×` 压至 **`1.06×`** | [02_varlen_pack.csv](results/s4000_8gpu/02_varlen_pack.csv) / [02_varlen_pack.json](results/s4000_8gpu/02_varlen_pack.json) |
-| **8 卡全量 36L GSM8K GRPO 端到端** | 六组编排全跑通（30 步奖励全有限、KL 稳定于 `[2.35e-4, 3.91e-4]`、`SyncMaxDiff = 0.0`）：**`disagg_6p2t + partial_rollout`** 将单步耗时由 `colocated + bulk_sync` 的 `40.52 s` 压降至 **`27.95 s`（`-31.0%`）**，15.62 s 训练完全异步掩盖于 25.87 s Rollout 中；`Partial Rollout` 将长尾气泡从 **`16.29% / 27.46% / 22.21%` 彻底清零至 `0.00%`**；`6P+2T` 端到端吞吐达 **`292.85 / 283.45 tok/s`** 全面领先时分与 `4P+4T` | [03_grpo_e2e.csv](results/s4000_8gpu/03_grpo_e2e.csv) / [03_grpo_e2e.json](results/s4000_8gpu/03_grpo_e2e.json) |
-| **底层硬件与 FSDP2 排障防线** | 定位并修复 `disagg_6p2t` 2 卡 FSDP2 训练 OOM 根因：独立 `fully_shard(model.embed_tokens)` 将词表根单元 FP32 ReduceScatter 峰值连续缓冲从 **`4.64 GiB` 砍半至 `2.32 GiB`（`-50.0%`）**；叠加 `lm_head` 沿 `vocab=151,936` 按 `65,536` 分块防 MTT S4000 `muBLAS` BF16 `dW` INT32 溢出，实现全量 36 层零错误闭环 | [src/disagg_grpo/grpo_system.py](src/disagg_grpo/grpo_system.py) |
+| **活体双引擎跨引擎 MCCL 权重热同步（Phase 4）** | 真实 8 卡 `vLLM V1 + FSDP2` 活体协同（实证 MUSA `is_sleep_mode_available() == False`，构成训推分离硬性动机）：经 `StatelessProcessGroup + PyNcclCommunicator + worker_extension_cls` 零磁盘热更 `15.26 GiB`（399 张量），**512 MiB 分桶 MCCL 耗时 `2,910.4 ms`（`4P+4T`, `10.0×` vs 磁盘 `29.05 s`） / `1,881.2 ms`（`6P+2T`, `17.3×` vs 磁盘 `32.46 s`）**；`vLLM load_weights` 由 `447.4 ms` 压至 **`97.0 ms`（`4.6×`）**；峰值暂存由 `15.26 GiB / 1.16 GiB` 封顶至 **`256 MiB`**；严格验证更新前 `PreDiff = 4.88e-4 > 0` → 更新后 `qkv_proj`/`gate_up_proj` 拆回全 399 张量 **`PostDiff = 0.0`（位级一致）**；`block_size=32` 解锁原生 C++ FlashAttn，活体 Rollout 吞吐跃升至 **`584.1–732.8 tok/s`（`2.07×–2.64×` vs Phase-3 PyTorch）** | [04_vllm_fsdp_disagg.csv](results/s4000_8gpu/04_vllm_fsdp_disagg.csv) / [04_vllm_fsdp_disagg.json](results/s4000_8gpu/04_vllm_fsdp_disagg.json) |
+| **40 步官方 `hendrycks_math` + `MATH-500` 收敛验证（Phase 4）** | 4P+4T 活体双引擎跑满 40 步官方 `hendrycks_math` L3–5（`16 prompts × G=8 = 128 轨迹/步`, `max_tokens=1024`, `lr=1e-6`, `IS clip=2.0`, `max_staleness=2`）：固定 150 题留出集 `MATH-500` 上 **`partial_rollout` 最终达 `76.67%`（`+2.67 pp` vs Step 0），L3–5 难题达 `66.34%`（`+2.97 pp`）**，持平并反超 `bulk_sync`（`74.00%` / `62.38%`）；同时将 Rollout 长尾气泡由 `38.19%` 压至 **`13.35%`（`-65.0% / 2.86×`）**、40 步净省墙钟 **`406 s`**（`9,295 → 8,889 s`），全程 `KL` 均值仅 **`0.00124`**（`< 0.0044`，Clip `0.11%`），证实零离策略精度退化 | [05_grpo_convergence_eval.csv](results/s4000_8gpu/05_grpo_convergence_eval.csv) / [05_grpo_convergence_steps.csv](results/s4000_8gpu/05_grpo_convergence_steps.csv) / [05_grpo_convergence_summary.json](results/s4000_8gpu/05_grpo_convergence_summary.json) |
+| **1K–8K 变长打包跨区间消融 vs `veRL` 默认（Phase 4）** | 跨 `1K / 2K / 4K / 8K` 四区间实测（12L `Qwen3-8B`, 8 卡）：诚实证实纯二次项 `lpt_l2` 在 `4K / 8K` 因 Token 总量失衡（`1.28×–1.36×`）反而较 `veRL` 默认 `greedy_tokens` **劣化 `-10.7% / -10.2%`**；本文 Roofline 标定混合代价 **`hybrid_cost`（$\alpha \sum L + \beta \sum L^2$，$L^* = 41.9\text{K}$）** 在全部 4 个区间全胜，稳居 **`16.7–17.0k tok/s`**，相对 `veRL` 默认提速 **`+7.7% / +15.8% / +8.8% / +16.4%`**、相对 `padded` 提速 **`2.24×–2.59×`**，FP32 梯度等价误差仅 **`8.20e-8`** | [02b_varlen_crossover_8k.csv](results/s4000_8gpu/02b_varlen_crossover_8k.csv) / [02b_varlen_crossover_8k.json](results/s4000_8gpu/02b_varlen_crossover_8k.json) |
+| **Phase 3 同框架 15.26 GiB 权重同步 & 128–2048 打包基线** | 单框架同进程组 `01_weight_sync` 分桶 MCCL 达 `973.8 / 969.8 ms`（`35.1×–35.2×` vs 磁盘，峰值暂存 `256 MiB`，`MaxAbsDiff=0.0`）；`02_varlen_pack`（`128–2048`）实证 `greedy_tokens` `2.71×` vs `padded`（`MaxGradDiff=3.73e-9`）并首次发现 $O(L)/O(L^2)$ 边界，直接催生 Phase 4 的 `hybrid_cost` | [01_weight_sync.csv](results/s4000_8gpu/01_weight_sync.csv) / [02_varlen_pack.csv](results/s4000_8gpu/02_varlen_pack.csv) |
+| **Phase 3 原生 36L GSM8K GRPO 六组受控对照** | 六组编排全跑通（30 步奖励全有限、KL 稳定于 `[2.35e-4, 3.91e-4]`、`SyncMaxDiff = 0.0`）：**`disagg_6p2t + partial_rollout`** 将单步耗时由 `colocated + bulk_sync` 的 `40.52 s` 压降至 **`27.95 s`（`-31.0%`）**，15.62 s 训练完全异步掩盖于 25.87 s Rollout 中；`Partial Rollout` 将长尾气泡从 `16.29%–27.46%` 彻底清零至 **`0.00%`** | [03_grpo_e2e.csv](results/s4000_8gpu/03_grpo_e2e.csv) / [03_grpo_e2e.json](results/s4000_8gpu/03_grpo_e2e.json) |
+| **MUSA/vLLM/FSDP2 五项硬核工程突破** | ① `vLLM` `block_size=16 → 32` 绕过 `mp_22` Python 回退恢复原生 C++ FlashAttn（`18.5×–42×`）；② `_CPUOffloadAdamW` 释放每卡 **`16.38 GiB`** 显存同时保留 FP32 主权重防 `lr=1e-6` BF16 ULP 下溢；③ `512-tok` + `65,536-vocab` `lm_head` 分块重计算（AC）兼顾防 `muBLAS` INT32 溢出与省 10+ GiB Logits 显存；④ 不对称 microbatch FSDP2 虚拟零梯度对齐防通信死锁；⑤ 独立 `fully_shard(model.embed_tokens)` 将 2 卡根单元缓冲砍半 **`4.64 → 2.32 GiB`** | [src/disagg_grpo/dual_engine.py](src/disagg_grpo/dual_engine.py) / [src/disagg_grpo/vllm_refit_worker.py](src/disagg_grpo/vllm_refit_worker.py) / [src/disagg_grpo/grpo_system.py](src/disagg_grpo/grpo_system.py) |
 
 ---
 
@@ -23,26 +25,26 @@
 
 ```mermaid
 flowchart LR
-    subgraph SW0["左 PCIe 5.0 Switch (GPU 0-3, 同域 MPB 40.5 GB/s)"]
-        R0["Rollout Worker 引擎\n(连续批处理 KV Cache + 前缀接续)"]
-        RS["Rollout 调度器\n(Bulk-Sync vs Partial Rollout\n零气泡回填 + max_staleness 控制)"]
-        RV["可验证规则奖励器\n(GSM8K #### 精确提取\n+ GRPO 组内优势归一化)"]
+    subgraph SW0["左 PCIe 5.0 Switch (GPU 0-3 / 0-5, 同域 MPB 40.5 GB/s)"]
+        R0["活体 vLLM 0.29.1 V1 Worker\n(block_size=32 原生 C++ FlashAttn\n+ worker_extension_cls 原位 load_weights)"]
+        RS["Rollout 调度器\n(Bulk-Sync vs Partial Rollout\nbudget=256 + max_staleness=2)"]
+        RV["可验证规则奖励器\n(GSM8K / hendrycks_math / MATH-500\n+ GRPO 组内优势归一化)"]
         R0 --> RS --> RV
     end
 
     subgraph XLINK["跨 Switch 低速边界 (16.2 GB/s)"]
-        Q["异步轨迹流式队列\n(仅传紧凑 Token ID + 标量奖励)"]
-        WS["分桶流式 MCCL 权重热同步\n(256-512 MiB 固定显存上限\n+ 全参 MaxAbsDiff=0.0 校验)"]
+        Q["异步轨迹流式队列\n(Token ID + behavior log_probs + 标量奖励)"]
+        WS["跨引擎分桶 MCCL 权重热同步\n(StatelessProcessGroup + PyNcclCommunicator\n256-512 MiB 封顶 + qkv/gate_up 拆回验 0.0)"]
     end
 
-    subgraph SW1["右 PCIe 5.0 Switch (GPU 4-7, 同域 MPB 40.5 GB/s)"]
-        VP["Padding-Free 变长打包器\n(块对角因果注意力 + Greedy / L²-LPT)"]
-        TR["FSDP2 Actor 训练器\n(独立 fully_shard embed_tokens\n+ 65536 lm_head 词表分块)"]
+    subgraph SW1["右 PCIe 5.0 Switch (GPU 4-7 / 6-7, 同域 MPB 40.5 GB/s)"]
+        VP["Roofline 混合代价变长打包器\n(α·ΣL + β·ΣL², 不对称 microbatch 对齐)"]
+        TR["FSDP2 Actor 训练器\n(FP32 主权重 + _CPUOffloadAdamW 省 16.38 GiB\n+ 512-tok/65536-vocab lm_head 分块 AC)"]
         VP --> TR
     end
 
     RV -->|"完整组轨迹"| Q --> VP
-    TR -->|"周期全参热更新 (15.26 GiB BF16)"| WS -->|"零误差覆盖"| R0
+    TR -->|"FSDP2 full_tensor → 跨引擎零磁盘热更 (15.26 GiB)"| WS -->|"原位 load_weights"| R0
 ```
 
 系统支持三种受控 8 卡编排模式，用于定量测量“训推资源配比”与“异步调度”的独立贡献：
@@ -119,6 +121,69 @@ flowchart LR
 
 ---
 
+### 4. Phase 4 实验 02b：`1K–8K` 变长打包交叉点消融 vs `veRL` 默认（[02b_varlen_crossover_8k.csv](results/s4000_8gpu/02b_varlen_crossover_8k.csv)）
+
+![1K-8K变长打包跨区间实测与失衡根因剖析](docs/figures/fig4_varlen_crossover_8k.png)
+
+> **为何必须从纯 `lpt_l2` 升级为 Roofline 混合代价 `hybrid_cost`？** 在 Phase 3 实验 02 发现 `128–2048` 区间纯 $\sum L_i^2$ 均衡落后后，Phase 4 将评测扩展至 `1K / 2K / 4K / 8K` 四档（12 层 `Qwen3-8B`, 8 卡 FSDP2 + AC），以 `veRL` 默认的 `greedy_tokens`（均衡 $\sum L_i$）为主强基线，系统对比 `padded`、`greedy_tokens`、`lpt_l2` 与硬件 Roofline 标定的混合代价 **`hybrid_cost`（$\alpha \sum L_i + \beta \sum L_i^2$，解析/标定拐点 $L^* = 41.9\text{K}$）**：
+
+| 序列长度区间 | `padded` 吞吐 (tok/s) | `veRL` 默认 `greedy_tokens` (tok/s) | 纯 `lpt_l2` (tok/s, vs 默认) | **`hybrid_cost` (tok/s, vs 默认 / vs padded)** | `lpt_l2` `TokImb / L2Imb` | **`hybrid_cost` `TokImb / L2Imb / HybImb`** |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: |
+| `1K` (`128–1024`, 64 条) | 7,495.3 | 15,830.5 | 15,950.9 (`+0.8%`) | **17,048.8 (`+7.7%` / `2.27×`)** | `1.100 / 1.007` | **`1.009 / 1.088 / 1.008`** |
+| `2K` (`256–2048`, 64 条) | 6,630.3 | 14,626.0 | 16,207.9 (`+10.8%`) | **16,939.3 (`+15.8%` / `2.55×`)** | `1.085 / 1.006` | **`1.010 / 1.058 / 1.011`** |
+| `4K` (`512–4096`, 48 条) | 6,574.1 | 15,635.8 | **13,962.8 (`-10.7%` 劣化)** | **17,010.5 (`+8.8%` / `2.59×`)** | **`1.283`** `/ 1.006` | **`1.043 / 1.250 / 1.033`** |
+| `8K` (`1024–8192`, 32 条) | 7,480.5 | 14,390.8 | **12,928.0 (`-10.2%` 劣化)** | **16,749.4 (`+16.4%` / `2.24×`)** | **`1.364`** `/ 1.017` | **`1.043 / 1.159 / 1.025`** |
+
+> **诚实边界与机理解释**：在 `1K–8K` 全区间内（均远小于 `Qwen3-8B` 线性/二次算力打平拐点 $L^* \approx 41.9\text{K}$），线性 MLP/投影耗时仍占主导。因此纯 `lpt_l2` 在 `4K / 8K` 虽然把 `L2Imb` 压至 `1.006 / 1.017`，却把 `TokImb` 推高至 **`1.283× / 1.364×`**，导致吞吐反而比 `veRL` 默认**劣化 `-10.7% / -10.2%`**；而 `hybrid_cost` 按真实 Roofline 权重同时将 `TokImb` 压至 `1.009–1.043×`、`L2Imb` 压至 `1.058–1.250×`、`HybImb` 锁死在 **`1.008–1.033×`**，跨全区间稳定输出 **`16.7–17.0k tok/s`**（相对 `veRL` 默认提速 **`+7.7% ~ +16.4%`**，FP32 梯度等价验证 `LossDiff = 4.77e-7, MaxGradDiff = 8.20e-8`）。
+
+---
+
+### 5. Phase 4 实验 04：活体双引擎（`vLLM V1 + FSDP2`）跨引擎 MCCL 权重热同步与 Rollout 跃升（[04_vllm_fsdp_disagg.csv](results/s4000_8gpu/04_vllm_fsdp_disagg.csv)）
+
+![活体双引擎跨引擎MCCL权重热同步与Rollout吞吐跃升](docs/figures/fig5_vllm_fsdp_refit.png)
+
+> **真实生产级双引擎协同**：在 8×MTT S4000 上，左侧 `P` 张卡运行独立 `vLLM 0.29.1 V1` 活体引擎进程（挂载自定义 `DisaggGrpoVllmWorkerExtension`），右侧 `T` 张卡运行独立 `PyTorch FSDP2` 训练进程组；同时程序实测 `current_platform.is_sleep_mode_available() == False`（MUSA 当前不支持 CUDA `cuMem` 级别的 `vLLM` Sleep Mode 原位显存卸载，从硬件机制上证实了训推分离的必要性）。训练更新后，Trainer 全员对称执行 `FSDP2 full_tensor()` 聚合，由 Rank 0 经 `StatelessProcessGroup + PyNcclCommunicator` 直接向全部 `P` 个活体 `vLLM` Worker 流式广播，接收端调用 `model_runner.model.load_weights()` 原位更新融合参数（`qkv_proj` / `gate_up_proj`），再通过无损拆回融合张量对全 399 张量做更新前/后逐元素比对（[04_vllm_fsdp_disagg.json](results/s4000_8gpu/04_vllm_fsdp_disagg.json)）：
+
+| 拓扑 | 同步模式 | 桶数 | 总耗时 (ms) | 相对磁盘提速 | 有效带宽 (GB/s) | Pack / Comm / `load_weights` (ms) | 峰值暂存显存 | 更新前 `PreDiff` → 更新后 `PostDiff` | 位级一致 |
+| :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| `4P+4T` | `disk_reload` | 1 | 29,053.4 | `1.00×` | 0.525 | 7,215.2 / 8.4 / 14,176.0 | 15.26 GiB | `4.95e-4` → `0.0` | `True` |
+| `4P+4T` | `per_tensor_mccl` | 399 | 2,982.0 | `9.74×` | 5.116 | 2,022.7 / 2,523.7 / 438.2 | 1.16 GiB | `4.88e-4` → `0.0` | `True` |
+| `4P+4T` | `bucketed_256m_mccl` | 82 | 2,924.4 | `9.93×` | 5.217 | 2,017.6 / 2,776.1 / 142.6 | **`256.0 MiB`** | `4.88e-4` → `0.0` | `True` |
+| **`4P+4T`** | **`bucketed_512m_mccl`** | 34 | **2,910.4** | **`9.98×`** | **5.242** | 2,007.2 / 2,802.5 / **98.3** | `512.0 MiB` | `4.88e-4` → **`0.0`** | **`True`** |
+| `6P+2T` | `disk_reload` | 1 | 32,459.9 | `1.00×` | 0.470 | 9,841.0 / 8.5 / 15,876.1 | 15.26 GiB | `5.19e-4` → `0.0` | `True` |
+| `6P+2T` | `per_tensor_mccl` | 399 | 1,951.2 | `16.64×` | 7.819 | 984.5 / 1,497.9 / 447.4 | 1.16 GiB | `4.88e-4` → `0.0` | `True` |
+| `6P+2T` | `bucketed_256m_mccl` | 82 | 1,895.2 | `17.13×` | 8.050 | 989.9 / 1,747.6 / 138.7 | **`256.0 MiB`** | `4.88e-4` → `0.0` | `True` |
+| **`6P+2T`** | **`bucketed_512m_mccl`** | 34 | **1,881.2** | **`17.25×`** | **8.110** | 979.0 / 1,775.9 / **97.0** | `512.0 MiB` | `4.88e-4` → **`0.0`** | **`True`** |
+
+- **Rollout 引擎吞吐跃升（`block_size=32` 关键突破）**：相比 Phase 3 原生 PyTorch Rollout（`4P+4T: 260.9 tok/s`, `6P+2T: 292.9 tok/s`），活体 `vLLM V1` 引擎将聚合生成吞吐推升至 **`4P+4T: 584.1 (GSM8K) / 687.6 (MATH-500) tok/s`（`2.24× / 2.64×`）** 与 **`6P+2T: 606.2 / 732.8 tok/s`（`2.07× / 2.50×`）**；训推异步重叠后 `6P+2T` 单步由 `44.45 s` 压至 **`37.18 s`（`1.195×`）**，端到端有效吞吐达 **`695.7 tok/s`**（`4P+4T` 达 `640.2 tok/s`，训练峰值显存稳控 `40.71 GiB`）。
+- **为何 `6P+2T` 热同步比 `4P+4T` 快 `1.03 s`？** `4P+4T` 训练侧为保证 `lr=1e-6` 长程收敛启用 **FP32 主权重**，`FSDP2 full_tensor + FP32→BF16` 转换使 `pack_ms` 为 `2.01 s`；而 `6P+2T` 受 2 卡显存水位约束使用 BF16 主权重，`pack_ms` 仅 `0.98 s`。
+
+---
+
+### 6. Phase 4 实验 05：40 步官方 `hendrycks_math`（L3–5）+ 固定 150 题 `MATH-500` 收敛验证（[05_grpo_convergence_summary.json](results/s4000_8gpu/05_grpo_convergence_summary.json)）
+
+![40步官方hendrycks_math与MATH500留出集GRPO收敛实测](docs/figures/fig6_math_grpo_convergence.png)
+
+在 `4P+4T` 活体双引擎（`Qwen3-8B`, `hybrid_cost` 打包, `16 prompts × G=8 = 128 轨迹/步`, `max_tokens=1024`, `partial_budget=256`, `max_staleness=2`, `clip_eps=0.2`, `is_clip_max=2.0`, `beta_kl=0.01`, `lr=1e-6`）上，使用 `350` 道官方 `hendrycks_math` Level 3–5 难题训练 40 步，并每 10 步在**固定 150 题留出集 `MATH-500`** 上统一评测（[05_grpo_convergence_eval.csv](results/s4000_8gpu/05_grpo_convergence_eval.csv) / [05_grpo_convergence_steps.csv](results/s4000_8gpu/05_grpo_convergence_steps.csv)）：
+
+| 调度模式（40 步 `4P+4T`） | 总墙钟耗时 (s) | 均 Rollout / Train / Refit (s) | Rollout 气泡均值 | `KL` 均值 / 峰值 | Clip 占比 | 步均 / 最大滞后 | 留出集 `MATH-500` Step 0 → 40 总体准确率 | 留出集 `L3–5` 难题 Step 0 → 40 准确率 | 格式准确率 Step 0 → 40 |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| `bulk_sync`（同步基线） | 9,295.14 | 109.31 / 109.81 / 2.92 | 38.19% | `0.00098` / `0.00275` | 0.12% | `0.000` / `0` | `74.00% → 74.00%` (`+0.00 pp`, 峰值 `76.67%`) | `63.37% → 62.38%` (`-0.99 pp`, 峰值 `65.35%`) | `82.00% → 87.33%` |
+| **`partial_rollout`（本文）** | **8,888.76 (`-406 s`)** | **99.08 (`-9.4%`)** / 109.78 / 2.92 | **13.35% (`-65.0% / 2.86×`)** | **`0.00124`** / `0.00432` | **0.11%** | **`0.858` / `2`** | **`74.00% → 76.67%` (`+2.67 pp`)** | **`63.37% → 66.34%` (`+2.97 pp`)** | `82.00% → 84.67%` |
+
+> **科学诚实说明**：在 40 步在线训练窗口内，由于不同批次抽取的 `hendrycks_math` Level 3–5 题目原生难度方差较大，单步训练 batch 奖励本身会随题组难易自然波动（`bulk_sync` 前 5 / 后 5 步均值 `0.718 / 0.791`，`partial_rollout` `0.712 / 0.719`）；正因如此，必须以**完全隔离的固定 150 题 `MATH-500` 留出集**作为金标准——留出集评测清晰证实，在 `IS clip ≤ 2.0 + max_staleness = 2 + β_KL = 0.01` 保护下，`partial_rollout` 在将长尾气泡压缩 **`2.86×`**、40 步净省 **`406 s`** 墙钟的同时，最终总体（`+2.67 pp`）与难题（`+2.97 pp`）准确率均持平并反超 `bulk_sync`，`KL` 全程低于 `0.0044`，零离策略发散。
+
+---
+
+### 7. Phase 4 四项 MUSA / vLLM / FSDP2 底层工程突破汇总
+
+1. **`vLLM 0.29.1.musa` `block_size=16 → 32`（`18.5×–42×` 内核提速）**：`MTT S4000`（`mp_22`）原生 C++ `mp22_flash_attn_varlen_func` 仅支持 `page_size ∈ {32, 64}`；Python API 默认 `block_size=16` 会触发 `16 % 32 != 0` 异常并被 `flash_attn/vllm_interface.py` 静默回退至纯 Python 循环注意力。在 [dual_engine.py](src/disagg_grpo/dual_engine.py) 显式指定 `block_size=32` 后直接恢复原生 C++ 核，解锁 `584–733 tok/s` 活体 Rollout 吞吐。
+2. **`_CPUOffloadAdamW` 释放每卡 `16.38 GiB` 显存 + FP32 主权重防 `lr=1e-6` 下溢**：`Qwen3-8B` 在 `lr = 1e-6` 下若直接用 BF16 存主权重，量级 `1.0` 附近的 BF16 ULP 约为 $2^{-7} \approx 7.8 \times 10^{-3} \gg 10^{-6}$，梯度步长会被完全舍入吞噬导致无法收敛；但 4 卡 FSDP2 同时在显存驻留 FP32 主权重 + FP32 Adam 一/二阶矩（`m, v`）会击穿 48 GiB。在 [dual_engine.py](src/disagg_grpo/dual_engine.py) 实现严格数学等价的 `_CPUOffloadAdamW`，将 Adam 一/二阶矩卸载至 985 GB 主机内存，每卡净释放 **`16.38 GiB`** 显存，在 48 GiB 卡上兼得 FP32 主权重精度与稳定不 OOM。
+3. **`512-tok` `lm_head` 分块重计算（AC）+ `65,536` 词表分块**：在 [grpo_system.py](src/disagg_grpo/grpo_system.py) `compute_token_log_probs()` 中，将每个 `512`-token 切片的 `lm_head + log_softmax + gather` 整体包入 `activation_checkpoint(..., use_reentrant=False)`，并叠加 `vocab_chunk = 65,536` 防 `muBLAS` INT32 溢出，避免 6,144-token 微批物化 `[6144, 151936]` FP32 Logits 导致 10+ GiB 峰值显存尖峰。
+4. **不对称 Microbatch 的 FSDP2 集合通信对齐防死锁**：采用变长打包后，不同训练卡在同一步可能切出不同数量的 microbatch；若少 microbatch 的卡提前跳出循环，会与其它卡的 FSDP2 `AllGather / ReduceScatter` 错位死锁。在 [dual_engine.py](src/disagg_grpo/dual_engine.py) 中先对各卡 `len(microbatches)` 做 `all_reduce(MAX)` 对齐循环轮数，空槽位卡按与 `if` 分支完全一致的顺序对 `ref_model` 与 `actor` 执行极小 dummy 零梯度前反传，确保 40 步高强度变长训练零死锁。
+
+---
+
 ## 四、离线 Perfetto Trace 核验指引
 
 项目已采集 8 卡真实 `disagg_4p4t + partial_rollout` 稳态完整 Perfetto Trace（`grpo_4p4t_partial.trace.json.gz`，压缩体积 `281.75 MiB`，包含 **`12,398,097`** 条 Kineto 事件，因体积过大不提交至 Git 仓库，独立归档于离线交付包）。载入 [ui.perfetto.dev](https://ui.perfetto.dev/) 后可重点验证：
@@ -131,33 +196,40 @@ flowchart LR
 
 ```text
 disagg-grpo-sys/
-├── README.md                                  # 项目文档、全量真机结果表与架构排障说明
+├── README.md                                  # 项目文档、Phase 3/4 全量真机结果表与架构排障说明
 ├── pyproject.toml                             # 包配置与 pytest 依赖
 ├── analysis/
-│   └── plot_grpo_figures.py                   # 从 results/s4000_8gpu/ 一键复现全部 3 张 220-DPI 中文图
+│   ├── plot_grpo_figures.py                   # 从 results/s4000_8gpu/ 一键复现 Phase 3 全部 3 张图 (fig1..fig3)
+│   └── plot_phase4_grpo_figures.py            # 从 results/s4000_8gpu/ 一键复现 Phase 4 全部 3 张图 (fig4..fig6)
 ├── docs/
-│   ├── figures/                               # fig1..fig3 高清中文分析图
-│   └── interview_prep_cn.md                   # RL Infra 简历写法、10 道高频深挖题与 3 天吸收手册
-├── results/s4000_8gpu/                        # 8×MTT S4000 原始 CSV/JSON 实测数据 (01..03)
+│   ├── figures/                               # 6 张 220-DPI 高清中文分析图 (fig1..fig6)
+│   └── interview_prep_cn.md                   # RL Infra 简历写法、15 道高频深挖题与吸收手册
+├── results/s4000_8gpu/                        # 8×MTT S4000 原始 CSV/JSON 实测数据 (01..05 含 02b)
 ├── src/disagg_grpo/
-│   ├── reward_verifier.py                     # GSM8K/MATH 规则解析 + 格式奖励 + GRPO 组内优势归一化
-│   ├── varlen_packer.py                       # Padding-Free 打包 + Greedy/L²-LPT 均衡 + 精确 GRPO Loss/KL
+│   ├── reward_verifier.py                     # GSM8K/MATH-500 规则解析 + 格式奖励 + GRPO 组内优势归一化
+│   ├── varlen_packer.py                       # Padding-Free 打包 + Greedy/L²/Roofline hybrid_cost + 精确 GRPO Loss/KL
 │   ├── rollout_scheduler.py                   # Bulk-Sync vs Partial Rollout 前缀接续 + 异步流式队列
 │   ├── weight_sync.py                         # 磁盘 / 逐张量 / 256–512 MiB 分桶 MCCL 广播 + 零误差校验
-│   └── grpo_system.py                         # 8 卡 Qwen3-8B GRPO 端到端编排（colocated / 4P4T / 6P2T）
+│   ├── vllm_refit_worker.py                   # vLLM V1 Worker 扩展（PyNcclCommunicator + qkv/gate_up 拆回验 0.0）
+│   ├── dual_engine.py                         # 活体 vLLM V1 + FSDP2 双引擎编排（block_size=32 + _CPUOffloadAdamW + 对齐）
+│   └── grpo_system.py                         # 8 卡 Qwen3-8B GRPO 端到端编排与 512-tok/65536-vocab lm_head 分块 AC
 ├── benchmarks/
-│   ├── 01_bench_weight_sync.py                # 消融 1：15.26 GiB 全参权重热同步三方法对照
-│   ├── 02_bench_varlen_pack.py                # 消融 2：长尾 CoT（128–2048）变长打包与均衡消融
-│   └── 03_bench_grpo_e2e.py                   # 端到端：8 卡 36L Qwen3-8B GSM8K GRPO 六组对比与 Trace 导出
-└── tests/                                     # 13 项 CPU 单元测试（零 GPU 依赖全量验证）
+│   ├── 01_bench_weight_sync.py                # Phase 3：15.26 GiB 全参权重热同步三方法对照
+│   ├── 02_bench_varlen_pack.py                # Phase 3：长尾 CoT（128–2048）变长打包与均衡消融
+│   ├── 02b_bench_varlen_crossover_8k.py       # Phase 4：1K–8K 跨区间 Roofline hybrid_cost vs veRL 默认与纯 lpt_l2
+│   ├── 03_bench_grpo_e2e.py                   # Phase 3：8 卡 36L Qwen3-8B GSM8K GRPO 六组对比与 Trace 导出
+│   ├── 04_bench_vllm_fsdp_disagg.py           # Phase 4：活体 vLLM V1 + FSDP2 跨引擎 MCCL 热同步与 Rollout 评测
+│   └── 05_bench_grpo_convergence.py           # Phase 4：40 步官方 hendrycks_math L3–5 + 留出 MATH-500 收敛验证
+└── tests/                                     # 22 项 CPU 单元测试（零 GPU 依赖全量验证 Phase 3 + Phase 4）
 ```
 
-### 1. 本地 CPU 单元测试与全部图表复现（无需 GPU）
+### 1. 本地 CPU 单元测试与全部 6 张图表复现（无需 GPU）
 
 ```bash
 pip install -e ".[dev]"
 pytest -v
 python analysis/plot_grpo_figures.py
+python analysis/plot_phase4_grpo_figures.py
 ```
 
 ### 2. 8×MTT S4000 端到端真机复现指令
@@ -167,27 +239,37 @@ export MCCL_BUFFSIZE=8388608
 export MCCL_MIN_NCHANNELS=28
 export MCCL_MAX_NCHANNELS=28
 
-# 1. 36 层 Qwen3-8B（15.26 GiB BF16）全参权重热同步消融
+# 1. Phase 3：36 层 Qwen3-8B（15.26 GiB BF16）全参权重热同步消融
 torchrun --nproc_per_node=8 benchmarks/01_bench_weight_sync.py \
   --num-layers 36 --modes disk per_tensor bucketed --bucket-mb 256 512 \
   --out-json results/s4000_8gpu/01_weight_sync.json
 
-# 2. 长尾 CoT（128–2048）变长打包与 O(L)/O(L²) 边界消融
+# 2. Phase 3/4：长尾 CoT 变长打包（128–2048 基线 & 1K–8K Roofline hybrid_cost 跨区间消融）
 torchrun --nproc_per_node=8 benchmarks/02_bench_varlen_pack.py \
   --num-layers 12 --num-seqs 64 --min-len 128 --max-len 2048 \
   --out-json results/s4000_8gpu/02_varlen_pack.json
+torchrun --nproc_per_node=8 benchmarks/02b_bench_varlen_crossover_8k.py \
+  --out-dir results/s4000_8gpu
 
-# 3. 8 卡 36 层真实 Qwen3-8B + GSM8K 端到端 GRPO 闭环（六组全对比）
+# 3. Phase 3：8 卡 36 层真实 Qwen3-8B + GSM8K 端到端 GRPO 闭环（六组全对比）
 torchrun --nproc_per_node=8 benchmarks/03_bench_grpo_e2e.py \
   --modes colocated disagg_4p4t disagg_6p2t \
   --schedulers bulk_sync partial_rollout \
   --num-layers 36 --steps 5 --group-size 8 \
   --out-json results/s4000_8gpu/03_grpo_e2e.json
+
+# 4. Phase 4：活体双引擎（vLLM V1 + FSDP2）4P+4T / 6P+2T 跨引擎 MCCL 权重热同步与 Rollout 压测
+python benchmarks/04_bench_vllm_fsdp_disagg.py --out-dir results/s4000_8gpu
+
+# 5. Phase 4：40 步官方 hendrycks_math L3–5 + 固定 150 题 MATH-500 留出集收敛验证
+python benchmarks/05_bench_grpo_convergence.py \
+  --task math --steps 40 --modes bulk_sync partial_rollout \
+  --out-dir results/s4000_8gpu
 ```
 
 ---
 
 ## 六、延伸阅读
 
-- **RL Infra 专属中文简历写法、10 道高频深挖题与 3 天吸收手册**：[docs/interview_prep_cn.md](docs/interview_prep_cn.md)
-- **姊妹开源项目 — 双 PCIe 5.0 Switch 8 卡 vLLM MoE 拓扑感知并行、3D/USP 与 L2 KV 卸载**：[topo-moe-ep](https://github.com/ji096929/topo-moe-ep)
+- **RL Infra 专属中文简历写法、15 道高频深挖题与吸收手册**：[docs/interview_prep_cn.md](docs/interview_prep_cn.md)
+- **姊妹开源项目 — 双 PCIe 5.0 Switch 8 卡 vLLM MoE 拓扑感知并行、并行边界、跨架构与 V1 CPU KV Offload**：[topo-moe-ep](https://github.com/ji096929/topo-moe-ep)

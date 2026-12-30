@@ -1,0 +1,9 @@
+topology,num_rollout_gpus,num_train_gpus,is_sleep_mode_available,mode,total_gb,num_buckets,total_refit_ms,effective_bw_gbps,pack_ms,comm_ms,load_ms,peak_staging_mb,pre_refit_actor_vs_vllm_max_diff,post_refit_actor_vs_vllm_max_diff,all_workers_bitwise_exact,all_workers_weights_mutated_from_pre
+disagg_4p4t,4,4,False,disk_reload,15.2564,1,29053.399,0.525,7215.188,8.437,14175.997,15622.59,0.0004949569702148438,0.0,True,True
+disagg_4p4t,4,4,False,per_tensor_mccl,15.2564,399,2982.041,5.116,2022.684,2523.708,438.166,1187.0,0.00048828125,0.0,True,True
+disagg_4p4t,4,4,False,bucketed_256m_mccl,15.2564,82,2924.376,5.217,2017.648,2776.098,142.563,256.0,0.00048828125,0.0,True,True
+disagg_4p4t,4,4,False,bucketed_512m_mccl,15.2564,34,2910.417,5.242,2007.159,2802.499,98.341,512.0,0.00048828125,0.0,True,True
+disagg_6p2t,6,2,False,disk_reload,15.2564,1,32459.912,0.47,9841.035,8.502,15876.14,15622.59,0.000518798828125,0.0,True,True
+disagg_6p2t,6,2,False,per_tensor_mccl,15.2564,399,1951.227,7.819,984.45,1497.864,447.384,1187.0,0.00048828125,0.0,True,True
+disagg_6p2t,6,2,False,bucketed_256m_mccl,15.2564,82,1895.213,8.05,989.905,1747.648,138.661,256.0,0.00048828125,0.0,True,True
+disagg_6p2t,6,2,False,bucketed_512m_mccl,15.2564,34,1881.219,8.11,978.977,1775.875,96.963,512.0,0.00048828125,0.0,True,True
