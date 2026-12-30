@@ -1,0 +1,7 @@
+mode,scheduler,pack_strategy,world_size,num_layers,steps,mean_step_ms,mean_rollout_ms,mean_train_ms,mean_weight_sync_ms,mean_rollout_bubble_ratio,mean_l2_imbalance_ratio,mean_e2e_tokens_per_sec,max_weight_sync_diff
+colocated,bulk_sync,lpt_l2,8,36,5,40524.651,32767.632,6667.607,1064.557,0.1629,1.0129,261.01,0.0
+colocated,partial_rollout,lpt_l2,8,36,5,35735.129,28207.285,6436.514,1068.132,0.0,1.0349,233.72,0.0
+disagg_4p4t,bulk_sync,lpt_l2,8,36,5,40255.163,38202.673,13544.16,1911.428,0.2746,1.003,260.89,0.0
+disagg_4p4t,partial_rollout,lpt_l2,8,36,5,30023.876,27967.689,9375.367,1910.676,0.0,1.0076,236.94,0.0
+disagg_6p2t,bulk_sync,lpt_l2,8,36,5,35652.377,33630.528,21255.912,1843.709,0.2221,1.0007,292.85,0.0
+disagg_6p2t,partial_rollout,lpt_l2,8,36,5,27947.829,25867.785,15623.443,1860.077,0.0,1.0004,283.45,0.0

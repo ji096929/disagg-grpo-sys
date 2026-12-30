@@ -1,0 +1,5 @@
+mode,world_size,num_layers,total_gb,num_params,num_buckets,mean_total_sync_ms,mean_effective_bw_gbps,pack_ms,comm_or_io_ms,unpack_ms,peak_staging_mb,max_abs_diff,bitwise_exact
+disk,8,36,15.2564,399,1,34167.712,0.448,5049.43,11136.883,15570.524,15622.59,0.0,True
+per_tensor,8,36,15.2564,399,399,950.775,16.046,1.259,360.652,0.052,1187.0,0.0,True
+bucketed_256m,8,36,15.2564,399,82,973.765,15.667,9.392,3.343,0.012,256.0,0.0,True
+bucketed_512m,8,36,15.2564,399,34,969.822,15.731,9.434,1.74,0.006,512.0,0.0,True

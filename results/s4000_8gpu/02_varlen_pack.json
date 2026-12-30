@@ -1,0 +1,158 @@
+[
+  {
+    "strategy": "padded",
+    "world_size": 8,
+    "num_layers": 12,
+    "num_seqs": 64,
+    "mean_step_ms": 7028.599,
+    "effective_tokens_per_sec": 5441.9,
+    "measured_straggler_ratio": 1.3129,
+    "peak_mem_gb": 21.41,
+    "num_ranks": 8,
+    "per_rank_tokens": [
+      5929,
+      2396,
+      4304,
+      3889,
+      5285,
+      3607,
+      6140,
+      6699
+    ],
+    "per_rank_l2_cost": [
+      8152067,
+      735558,
+      3989876,
+      3047381,
+      6151023,
+      2813311,
+      9263682,
+      9654169
+    ],
+    "per_rank_num_seqs": [
+      8,
+      8,
+      8,
+      8,
+      8,
+      8,
+      8,
+      8
+    ],
+    "token_imbalance_ratio": 1.4011,
+    "l2_imbalance_ratio": 1.763,
+    "max_rank_l2": 9654169,
+    "mean_rank_l2": 5475883.38,
+    "total_valid_tokens": 38249,
+    "padded_total_tokens": 101984,
+    "padding_waste_ratio": 0.625,
+    "grad_equivalence": {
+      "loss_abs_diff": 0.0,
+      "max_grad_abs_diff": 3.725290298461914e-09
+    }
+  },
+  {
+    "strategy": "greedy_tokens",
+    "world_size": 8,
+    "num_layers": 12,
+    "num_seqs": 64,
+    "mean_step_ms": 2597.963,
+    "effective_tokens_per_sec": 14722.7,
+    "measured_straggler_ratio": 1.1892,
+    "peak_mem_gb": 13.794,
+    "num_ranks": 8,
+    "per_rank_tokens": [
+      5657,
+      4864,
+      5105,
+      3843,
+      5316,
+      5488,
+      3871,
+      4105
+    ],
+    "per_rank_l2_cost": [
+      6155607,
+      7737256,
+      8867985,
+      1299009,
+      8773846,
+      6162474,
+      3441519,
+      1369371
+    ],
+    "per_rank_num_seqs": [
+      10,
+      5,
+      5,
+      12,
+      4,
+      8,
+      7,
+      13
+    ],
+    "token_imbalance_ratio": 1.1832,
+    "l2_imbalance_ratio": 1.6195,
+    "max_rank_l2": 8867985,
+    "mean_rank_l2": 5475883.38,
+    "total_valid_tokens": 38249,
+    "padded_total_tokens": 81694,
+    "padding_waste_ratio": 0.5318,
+    "grad_equivalence": {
+      "loss_abs_diff": 0.0,
+      "max_grad_abs_diff": 3.725290298461914e-09
+    }
+  },
+  {
+    "strategy": "lpt_l2",
+    "world_size": 8,
+    "num_layers": 12,
+    "num_seqs": 64,
+    "mean_step_ms": 3269.057,
+    "effective_tokens_per_sec": 11700.3,
+    "measured_straggler_ratio": 1.5049,
+    "peak_mem_gb": 13.457,
+    "num_ranks": 8,
+    "per_rank_tokens": [
+      5266,
+      5327,
+      5676,
+      7090,
+      4190,
+      3985,
+      3314,
+      3401
+    ],
+    "per_rank_l2_cost": [
+      5431644,
+      5436639,
+      5429510,
+      5398296,
+      5433268,
+      5395457,
+      5498740,
+      5783513
+    ],
+    "per_rank_num_seqs": [
+      11,
+      11,
+      12,
+      15,
+      6,
+      5,
+      2,
+      2
+    ],
+    "token_imbalance_ratio": 1.4829,
+    "l2_imbalance_ratio": 1.0562,
+    "max_rank_l2": 5783513,
+    "mean_rank_l2": 5475883.38,
+    "total_valid_tokens": 38249,
+    "padded_total_tokens": 123728,
+    "padding_waste_ratio": 0.6909,
+    "grad_equivalence": {
+      "loss_abs_diff": 0.0,
+      "max_grad_abs_diff": 3.725290298461914e-09
+    }
+  }
+]

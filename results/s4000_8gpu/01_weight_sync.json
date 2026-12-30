@@ -1,0 +1,102 @@
+[
+  {
+    "mode": "disk",
+    "bucket_size_mb": 0.0,
+    "num_params": 399,
+    "num_buckets": 1,
+    "total_bytes": 16381470720,
+    "total_gb": 15.2564,
+    "pack_ms": 5049.43,
+    "comm_or_io_ms": 11136.883,
+    "unpack_ms": 15570.524,
+    "total_sync_ms": 31756.847,
+    "effective_bw_gbps": 0.48,
+    "peak_staging_mb": 15622.59,
+    "max_abs_diff": 0.0,
+    "bitwise_exact": true,
+    "world_size": 8,
+    "num_layers": 36,
+    "mean_total_sync_ms": 34167.712,
+    "mean_effective_bw_gbps": 0.448,
+    "iter_sync_ms": [
+      35746.724,
+      34999.564,
+      31756.847
+    ]
+  },
+  {
+    "mode": "per_tensor",
+    "bucket_size_mb": 0.0,
+    "num_params": 399,
+    "num_buckets": 399,
+    "total_bytes": 16381470720,
+    "total_gb": 15.2564,
+    "pack_ms": 1.259,
+    "comm_or_io_ms": 360.652,
+    "unpack_ms": 0.052,
+    "total_sync_ms": 950.649,
+    "effective_bw_gbps": 16.048,
+    "peak_staging_mb": 1187.0,
+    "max_abs_diff": 0.0,
+    "bitwise_exact": true,
+    "world_size": 8,
+    "num_layers": 36,
+    "mean_total_sync_ms": 950.775,
+    "mean_effective_bw_gbps": 16.046,
+    "iter_sync_ms": [
+      950.884,
+      950.792,
+      950.649
+    ]
+  },
+  {
+    "mode": "bucketed_256m",
+    "bucket_size_mb": 256.0,
+    "num_params": 399,
+    "num_buckets": 82,
+    "total_bytes": 16381470720,
+    "total_gb": 15.2564,
+    "pack_ms": 9.392,
+    "comm_or_io_ms": 3.343,
+    "unpack_ms": 0.012,
+    "total_sync_ms": 973.639,
+    "effective_bw_gbps": 15.669,
+    "peak_staging_mb": 256.0,
+    "max_abs_diff": 0.0,
+    "bitwise_exact": true,
+    "world_size": 8,
+    "num_layers": 36,
+    "mean_total_sync_ms": 973.765,
+    "mean_effective_bw_gbps": 15.667,
+    "iter_sync_ms": [
+      973.792,
+      973.863,
+      973.639
+    ]
+  },
+  {
+    "mode": "bucketed_512m",
+    "bucket_size_mb": 512.0,
+    "num_params": 399,
+    "num_buckets": 34,
+    "total_bytes": 16381470720,
+    "total_gb": 15.2564,
+    "pack_ms": 9.434,
+    "comm_or_io_ms": 1.74,
+    "unpack_ms": 0.006,
+    "total_sync_ms": 970.055,
+    "effective_bw_gbps": 15.727,
+    "peak_staging_mb": 512.0,
+    "max_abs_diff": 0.0,
+    "bitwise_exact": true,
+    "world_size": 8,
+    "num_layers": 36,
+    "mean_total_sync_ms": 969.822,
+    "mean_effective_bw_gbps": 15.731,
+    "iter_sync_ms": [
+      969.704,
+      969.708,
+      970.055
+    ]
+  }
+]
