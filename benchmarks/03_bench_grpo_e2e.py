@@ -46,7 +46,9 @@ def main() -> None:
     parser.add_argument("--max-cot-len", type=int, default=1024)
     parser.add_argument("--partial-budget", type=int, default=256)
     parser.add_argument("--bucket-mb", type=float, default=256.0)
+    parser.add_argument("--lr", type=float, default=1e-6)
     parser.add_argument("--use-real-decode", action="store_true")
+    parser.add_argument("--model-dir", default=None, help="本地 HuggingFace Qwen3-8B 权重目录（如 /dev/shm/models/Qwen3-8B）")
     parser.add_argument("--gsm8k-jsonl", default=None)
     parser.add_argument("--profile-trace", default=None, help="设置后仅对首个配置采集 2 步 Perfetto Trace 并安全退出")
     parser.add_argument("--out-json", default="results/s4000_8gpu/03_grpo_e2e.json")
@@ -81,8 +83,10 @@ def main() -> None:
                 max_cot_len=args.max_cot_len,
                 partial_step_budget=args.partial_budget,
                 bucket_size_mb=args.bucket_mb,
+                lr=args.lr,
                 use_real_decode=args.use_real_decode,
                 gsm8k_path=args.gsm8k_jsonl,
+                model_dir=args.model_dir,
                 trace_gz_path=args.profile_trace,
             )
             summary = summarize_grpo_reports(reports)
@@ -90,6 +94,7 @@ def main() -> None:
             summary["num_layers"] = args.num_layers
             summaries.append(summary)
             if rank == 0:
+                last_r = reports[-1] if reports else None
                 print(
                     f"[{mode:<12} | {sched:<15}] Step={summary['mean_step_ms']:8.2f} ms "
                     f"(Rollout={summary['mean_rollout_ms']:7.1f} ms, Train={summary['mean_train_ms']:7.1f} ms, "
@@ -97,6 +102,8 @@ def main() -> None:
                     f"Bubble={summary['mean_rollout_bubble_ratio']*100:5.1f}% | "
                     f"L2_Imb={summary['mean_l2_imbalance_ratio']:.3f} | "
                     f"E2E={summary['mean_e2e_tokens_per_sec']:7.1f} tok/s | "
+                    f"Rew={summary['reward_curve']} Acc={summary['accuracy_curve']} | "
+                    f"Loss={last_r.grpo_loss if last_r else 0.0:.4f} KL={last_r.kl_div if last_r else 0.0:.4f} | "
                     f"SyncMaxDiff={summary['max_weight_sync_diff']:.1e}",
                     flush=True,
                 )

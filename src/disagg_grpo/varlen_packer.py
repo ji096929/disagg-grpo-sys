@@ -532,7 +532,7 @@ def _compute_grpo_loss_core(
 
     # 在屏蔽位置将对数概率差置零，避免 exp 溢出污染反向梯度
     log_ratio = torch.where(loss_mask, policy_log_probs.float() - old_log_probs.float(), torch.zeros_like(mask_f))
-    ratio = torch.exp(log_ratio.clamp(min=-20.0, max=20.0))
+    ratio = torch.exp(log_ratio.clamp(min=-10.0, max=10.0))
     clipped_ratio = torch.clamp(ratio, 1.0 - clip_eps_low, 1.0 + clip_eps_high)
 
     adv = advantages.float()
@@ -541,8 +541,12 @@ def _compute_grpo_loss_core(
     pg_loss_tok = -torch.minimum(surr1, surr2)
 
     # Schulman 无偏 k3 KL 估计量: exp(log_ref - log_pi) - (log_ref - log_pi) - 1 >= 0
-    ref_diff = torch.where(loss_mask, ref_log_probs.float() - policy_log_probs.float(), torch.zeros_like(mask_f))
-    kl_tok = torch.exp(ref_diff.clamp(min=-20.0, max=20.0)) - ref_diff - 1.0
+    ref_diff = torch.where(
+        loss_mask,
+        (ref_log_probs.float() - policy_log_probs.float()).clamp(min=-10.0, max=10.0),
+        torch.zeros_like(mask_f),
+    )
+    kl_tok = torch.exp(ref_diff) - ref_diff - 1.0
 
     per_tok_total = (pg_loss_tok + beta_kl * kl_tok) * mask_f
 

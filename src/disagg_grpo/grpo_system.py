@@ -19,6 +19,8 @@ from __future__ import annotations
 
 import contextlib
 import gzip
+import json
+import math
 import os
 import shutil
 import sys
@@ -324,9 +326,9 @@ class Qwen3Attention(nn.Module):
         cu_seqlens: torch.Tensor | None = None,
         doc_ids: torch.Tensor | None = None,
         varlen_backend: Literal["per_seq", "block_mask"] = "per_seq",
-        past_kv: tuple[torch.Tensor, torch.Tensor] | None = None,
+        past_kv: Any = None,
         use_cache: bool = False,
-    ) -> tuple[torch.Tensor, tuple[torch.Tensor, torch.Tensor] | None]:
+    ) -> tuple[torch.Tensor, Any]:
         bsz, seqlen, _ = hidden_states.shape
         q = self.q_norm(
             self.q_proj(hidden_states).view(bsz, seqlen, self.num_heads, self.head_dim)
@@ -337,6 +339,23 @@ class Qwen3Attention(nn.Module):
         v = self.v_proj(hidden_states).view(bsz, seqlen, self.num_kv_heads, self.head_dim).transpose(1, 2)
 
         q, k = _apply_rope(q, k, cos, sin)
+
+        if isinstance(past_kv, list):
+            # 异构长度连续批处理（Continuous Batching）：共享单次 [B, 1, H] 线性投影读权重，仅对逐槽位变长 KV 算注意
+            new_kv_list: list[tuple[torch.Tensor, torch.Tensor]] = []
+            outs: list[torch.Tensor] = []
+            for bi in range(bsz):
+                ki = torch.cat([past_kv[bi][0], k[bi : bi + 1]], dim=2)
+                vi = torch.cat([past_kv[bi][1], v[bi : bi + 1]], dim=2)
+                new_kv_list.append((ki, vi))
+                ki_exp = ki.repeat_interleave(self.kv_groups, dim=1) if self.kv_groups > 1 else ki
+                vi_exp = vi.repeat_interleave(self.kv_groups, dim=1) if self.kv_groups > 1 else vi
+                outs.append(
+                    F.scaled_dot_product_attention(q[bi : bi + 1], ki_exp, vi_exp, is_causal=False)
+                )
+            out = torch.cat(outs, dim=0)
+            out = out.transpose(1, 2).contiguous().view(bsz, seqlen, self.num_heads * self.head_dim)
+            return self.o_proj(out), new_kv_list
 
         present_kv: tuple[torch.Tensor, torch.Tensor] | None = None
         if past_kv is not None:
@@ -463,9 +482,29 @@ class Qwen3GRPOModel(nn.Module):
                 )
         return self.norm(x)
 
-    def forward(self, input_ids: torch.Tensor) -> torch.Tensor:
-        """标准 `[B, S]` 前向返回 logits `[B, S, V]`。"""
-        h = self.forward_hidden(input_ids)
+    def forward(
+        self,
+        input_ids: torch.Tensor,
+        position_ids: torch.Tensor | None = None,
+        cu_seqlens: torch.Tensor | None = None,
+        doc_ids: torch.Tensor | None = None,
+        varlen_backend: Literal["per_seq", "block_mask"] = "per_seq",
+        target_ids: torch.Tensor | None = None,
+        token_chunk_size: int = 512,
+        squeeze_batch: bool = False,
+    ) -> torch.Tensor:
+        """统一入口（确保 FSDP2 根模块 pre-forward/post-forward 钩子正确触发）。"""
+        h = self.forward_hidden(
+            input_ids,
+            position_ids=position_ids,
+            cu_seqlens=cu_seqlens,
+            doc_ids=doc_ids,
+            varlen_backend=varlen_backend,
+        )
+        if squeeze_batch:
+            h = h.squeeze(0)
+        if target_ids is not None:
+            return self.compute_token_log_probs(h, target_ids, token_chunk_size=token_chunk_size)
         return self._lm_head_linear_safe(h)
 
     def forward_packed(
@@ -474,14 +513,14 @@ class Qwen3GRPOModel(nn.Module):
         varlen_backend: Literal["per_seq", "block_mask"] = "per_seq",
     ) -> torch.Tensor:
         """Padding-Free 变长打包前向，返回 `[T, V]` logits。"""
-        h = self.forward_hidden(
+        return self(
             packed.input_ids,
             position_ids=packed.position_ids,
             cu_seqlens=packed.cu_seqlens,
             doc_ids=packed.doc_ids,
             varlen_backend=varlen_backend,
+            squeeze_batch=True,
         )
-        return self._lm_head_linear_safe(h).squeeze(0)
 
     def compute_token_log_probs(
         self,
@@ -509,22 +548,27 @@ class Qwen3GRPOModel(nn.Module):
         varlen_backend: Literal["per_seq", "block_mask"] = "per_seq",
         token_chunk_size: int = 512,
     ) -> torch.Tensor:
-        h = self.forward_hidden(
+        return self(
             packed.input_ids,
             position_ids=packed.position_ids,
             cu_seqlens=packed.cu_seqlens,
             doc_ids=packed.doc_ids,
             varlen_backend=varlen_backend,
-        ).squeeze(0)
-        return self.compute_token_log_probs(h, packed.target_ids, token_chunk_size=token_chunk_size)
+            target_ids=packed.target_ids,
+            token_chunk_size=token_chunk_size,
+            squeeze_batch=True,
+        )
 
     def compute_padded_log_probs(
         self,
         padded: PaddedBatch,
         token_chunk_size: int = 512,
     ) -> torch.Tensor:
-        h = self.forward_hidden(padded.input_ids)
-        return self.compute_token_log_probs(h, padded.target_ids, token_chunk_size=token_chunk_size)
+        return self(
+            padded.input_ids,
+            target_ids=padded.target_ids,
+            token_chunk_size=token_chunk_size,
+        )
 
     @torch.no_grad()
     def forward_with_kv(
@@ -548,6 +592,32 @@ class Qwen3GRPOModel(nn.Module):
 
         logits = self._lm_head_linear_safe(self.norm(x))
         return logits, new_kvs
+
+    @torch.no_grad()
+    def forward_with_kv_varlen(
+        self,
+        input_ids: torch.Tensor,
+        per_slot_kvs: list[list[tuple[torch.Tensor, torch.Tensor]]],
+    ) -> tuple[torch.Tensor, list[list[tuple[torch.Tensor, torch.Tensor]]]]:
+        """异构前缀长度连续批处理单步增量解码（所有活跃槽位合并为 1 次 [B, 1] 权重读取）。"""
+        x = self.embed_tokens(input_ids)
+        bsz = x.shape[0]
+        pos_ids = torch.tensor(
+            [[slot_kv[0][0].shape[2]] for slot_kv in per_slot_kvs],
+            device=x.device,
+            dtype=torch.long,
+        )
+        cos, sin = build_rope_cos_sin(pos_ids, self.cfg.head_dim, self.cfg.rope_theta, x.dtype)
+
+        updated_slots: list[list[tuple[torch.Tensor, torch.Tensor]]] = [[] for _ in range(bsz)]
+        for idx, layer in enumerate(self.layers):
+            layer_slot_kvs = [slot_kv[idx] for slot_kv in per_slot_kvs]
+            x, new_layer_kvs = layer(x, cos, sin, past_kv=layer_slot_kvs, use_cache=True)
+            for bi in range(bsz):
+                updated_slots[bi].append(new_layer_kvs[bi])
+
+        logits = self._lm_head_linear_safe(self.norm(x))
+        return logits, updated_slots
 
 
 # ---------------------------------------------------------------------------
@@ -653,6 +723,72 @@ class GRPOStepReport:
     weight_sync_max_diff: float
 
 
+class _HFQwen3SafetensorsLoader:
+    """按分片流式加载 HuggingFace Qwen3 safetensors 权重，避免 8 卡同时在 CPU 驻留 16 GB 全参。"""
+
+    def __init__(self, model_dir: str) -> None:
+        self.model_dir = model_dir
+        index_path = os.path.join(model_dir, "model.safetensors.index.json")
+        single_path = os.path.join(model_dir, "model.safetensors")
+        if os.path.isfile(index_path):
+            with open(index_path, encoding="utf-8") as f:
+                idx_data = json.load(f)
+            self.weight_map: dict[str, str] = dict(idx_data["weight_map"])
+        elif os.path.isfile(single_path):
+            from safetensors import safe_open
+
+            with safe_open(single_path, framework="pt", device="cpu") as sf:
+                self.weight_map = {k: "model.safetensors" for k in sf.keys()}
+        else:
+            raise FileNotFoundError(
+                f"在 {model_dir} 中未找到 model.safetensors.index.json 或 model.safetensors"
+            )
+        self._open_shard_name: str | None = None
+        self._open_shard_handle: Any = None
+
+    def _get_tensor(self, hf_key: str) -> torch.Tensor:
+        from safetensors import safe_open
+
+        shard_name = self.weight_map[hf_key]
+        if self._open_shard_name != shard_name:
+            self._open_shard_handle = safe_open(
+                os.path.join(self.model_dir, shard_name), framework="pt", device="cpu"
+            )
+            self._open_shard_name = shard_name
+        return self._open_shard_handle.get_tensor(hf_key)
+
+    def _resolve_hf_key(self, mod_prefix: str, param_name: str) -> str:
+        full_local = f"{mod_prefix}.{param_name}" if mod_prefix else param_name
+        candidates = [f"model.{full_local}", full_local]
+        if full_local == "lm_head.weight":
+            candidates.append("model.embed_tokens.weight")
+        for cand in candidates:
+            if cand in self.weight_map:
+                return cand
+        raise KeyError(f"无法在 {self.model_dir} 权重索引中映射参数 {full_local!r}（候选: {candidates}）")
+
+    def load_into_module(
+        self,
+        mod: nn.Module,
+        mod_prefix: str,
+        device: torch.device,
+        dtype: torch.dtype,
+    ) -> None:
+        with torch.no_grad():
+            for n, p in mod.named_parameters():
+                hf_key = self._resolve_hf_key(mod_prefix, n)
+                src = self._get_tensor(hf_key)
+                if tuple(src.shape) != tuple(p.shape):
+                    raise ValueError(
+                        f"参数 {hf_key} 形状不匹配: checkpoint={tuple(src.shape)} vs model={tuple(p.shape)}"
+                    )
+                p.data.copy_(src.to(device=device, dtype=dtype, non_blocking=False))
+
+    def close(self) -> None:
+        self._open_shard_handle = None
+        self._open_shard_name = None
+
+
 def _build_sharded_actor(
     cfg: Qwen3GRPOConfig,
     runtime: DeviceRuntime,
@@ -662,10 +798,17 @@ def _build_sharded_actor(
     param_dtype: torch.dtype,
     activation_checkpointing: bool,
     seed: int,
+    model_dir: str | None = None,
 ) -> Qwen3GRPOModel:
-    """构建 Actor 模型；在多卡训练组上采用逐层 meta->device->FSDP2 `fully_shard` 防止显存尖峰。"""
-    def _init_mod(mod: nn.Module, s: int) -> None:
+    """构建 Actor 模型；在多卡训练组上采用逐层 meta->device(param_dtype)->FSDP2 `fully_shard` 防止显存尖峰。"""
+    hf_loader = _HFQwen3SafetensorsLoader(model_dir) if model_dir is not None else None
+
+    def _init_mod(mod: nn.Module, s: int, mod_prefix: str) -> None:
         mod.to_empty(device=device)
+        mod.to(dtype=param_dtype)
+        if hf_loader is not None:
+            hf_loader.load_into_module(mod, mod_prefix, device=device, dtype=param_dtype)
+            return
         gen = torch.Generator(device=device)
         gen.manual_seed(s)
         with torch.no_grad():
@@ -675,32 +818,102 @@ def _build_sharded_actor(
                 else:
                     p.normal_(0.0, 0.02, generator=gen)
 
-    if (
-        dist.is_initialized()
-        and len(train_ranks) > 1
-        and fully_shard is not None
-        and init_device_mesh is not None
-        and runtime.device_type in ("musa", "cuda")
-    ):
-        # 仅在训练进程组内部创建 FSDP2 1D 分片网格（4P4T 时锁死在右 Switch 4 卡）
-        from torch.distributed.device_mesh import DeviceMesh
+    try:
+        if (
+            dist.is_initialized()
+            and len(train_ranks) > 1
+            and fully_shard is not None
+            and init_device_mesh is not None
+            and runtime.device_type in ("musa", "cuda")
+        ):
+            # 复用全进程已统一创建的 train_pg 构建子集 DeviceMesh，避免仅训练卡调用 new_group 引发死锁
+            from torch.distributed.device_mesh import DeviceMesh
 
-        mesh = DeviceMesh(runtime.device_type, list(train_ranks), mesh_dim_names=("dp_shard",))
-        mp_policy = MixedPrecisionPolicy(param_dtype=param_dtype, reduce_dtype=torch.float32)
-        with torch.device("meta"):
-            model = Qwen3GRPOModel(cfg, use_activation_checkpointing=activation_checkpointing)
-        for idx, layer in enumerate(model.layers):
-            _init_mod(layer, seed + idx + 1)
-            fully_shard(layer, mesh=mesh, mp_policy=mp_policy)
-        _init_mod(model.embed_tokens, seed + 1000)
-        _init_mod(model.norm, seed + 1001)
-        _init_mod(model.lm_head, seed + 1002)
-        fully_shard(model, mesh=mesh, mp_policy=mp_policy)
+            if train_pg is not None:
+                mesh = DeviceMesh.from_group(
+                    train_pg,
+                    runtime.device_type,
+                    mesh=list(train_ranks),
+                    mesh_dim_names=("dp_shard",),
+                )
+            else:
+                mesh = init_device_mesh(
+                    runtime.device_type,
+                    (len(train_ranks),),
+                    mesh_dim_names=("dp_shard",),
+                )
+            mp_policy = MixedPrecisionPolicy(param_dtype=param_dtype, reduce_dtype=torch.float32)
+            with torch.device("meta"):
+                model = Qwen3GRPOModel(cfg, use_activation_checkpointing=activation_checkpointing)
+            for idx, layer in enumerate(model.layers):
+                _init_mod(layer, seed + idx + 1, f"layers.{idx}")
+                fully_shard(layer, mesh=mesh, mp_policy=mp_policy)
+            _init_mod(model.embed_tokens, seed + 1000, "embed_tokens")
+            fully_shard(model.embed_tokens, mesh=mesh, mp_policy=mp_policy)
+            _init_mod(model.norm, seed + 1001, "norm")
+            _init_mod(model.lm_head, seed + 1002, "lm_head")
+            fully_shard(model, mesh=mesh, mp_policy=mp_policy)
+            return model
+
+        model = Qwen3GRPOModel(cfg, use_activation_checkpointing=activation_checkpointing).to(
+            device=device, dtype=param_dtype
+        )
+        if hf_loader is not None:
+            hf_loader.load_into_module(model, "", device=device, dtype=param_dtype)
+        else:
+            model.init_deterministic_weights(seed=seed)
         return model
+    finally:
+        if hf_loader is not None:
+            hf_loader.close()
 
-    model = Qwen3GRPOModel(cfg, use_activation_checkpointing=activation_checkpointing)
-    model.init_deterministic_weights(seed=seed)
-    return model.to(device=device, dtype=param_dtype)
+
+def _load_rollout_model(
+    cfg: Qwen3GRPOConfig,
+    device: torch.device,
+    param_dtype: torch.dtype,
+    seed: int,
+    model_dir: str | None = None,
+) -> Qwen3GRPOModel:
+    model = Qwen3GRPOModel(cfg, use_activation_checkpointing=False).to(device=device, dtype=param_dtype)
+    if model_dir is not None:
+        loader = _HFQwen3SafetensorsLoader(model_dir)
+        try:
+            loader.load_into_module(model, "", device=device, dtype=param_dtype)
+        finally:
+            loader.close()
+    else:
+        model.init_deterministic_weights(seed=seed)
+    return model
+
+
+def _reshard_colocated_actor_to_rollout(
+    actor_model: Qwen3GRPOModel,
+    rollout_model: Qwen3GRPOModel,
+    device: torch.device,
+) -> tuple[float, float]:
+    """Colocated 模式下将 FSDP2 分片 Actor 权重聚合覆写至本地 Rollout 副本，返回 `(sync_ms, bw_gbps)`。"""
+    from .weight_sync import materialize_full_tensor
+
+    if device.type == "musa" and hasattr(torch, "musa"):
+        torch.musa.synchronize()
+    elif device.type == "cuda":
+        torch.cuda.synchronize()
+    t0 = time.perf_counter()
+    roll_map = dict(rollout_model.named_parameters())
+    total_bytes = 0
+    with torch.no_grad():
+        for name, p in actor_model.named_parameters():
+            full_t = materialize_full_tensor(p)
+            roll_map[name].data.copy_(full_t.to(device=device, dtype=roll_map[name].dtype))
+            total_bytes += int(full_t.numel()) * int(full_t.element_size())
+    if device.type == "musa" and hasattr(torch, "musa"):
+        torch.musa.synchronize()
+    elif device.type == "cuda":
+        torch.cuda.synchronize()
+    ms = (time.perf_counter() - t0) * 1e3
+    bw = (total_bytes / (1024**3)) / max(ms / 1e3, 1e-9)
+    return ms, bw
 
 
 def run_grpo_e2e_experiment(
@@ -719,19 +932,28 @@ def run_grpo_e2e_experiment(
     max_cot_len: int = 1024,
     partial_step_budget: int = 256,
     bucket_size_mb: float = 256.0,
-    lr: float = 1e-5,
+    lr: float = 1e-6,
     beta_kl: float = 0.04,
     use_real_decode: bool = False,
     activation_checkpointing: bool = True,
     gsm8k_path: str | None = None,
+    model_dir: str | None = None,
     trace_gz_path: str | None = None,
     seed: int = 42,
 ) -> list[GRPOStepReport]:
-    """运行完整的 8 卡（或单卡）Qwen3-8B GSM8K GRPO 闭环实验。"""
+    """运行完整的 8 卡（或单卡）Qwen3-8B GSM8K GRPO 闭环实验。
+
+    架构语义：
+    - `colocated`：8 卡时分复用（Rollout -> FSDP2 8 卡跨 Switch 训练 -> 本地权重 Reshard 严格串行）；
+    - `disagg_4p4t` / `disagg_6p2t`：异构角色物理隔离 + 1-Step 异步流水线重叠
+      （Switch 0 推理卡生成步 `t+1` 的同时，Switch 1 训练卡并行对步 `t` 执行同 Switch FSDP2 反传，
+       随后通过分桶 MCCL 权重热同步推进策略版本）。
+    """
     topo = build_grpo_topology(mode, world_size)
     is_rollout = rank in topo.rollout_ranks
     is_train = rank in topo.train_ranks
     is_sync_member = rank in topo.sync_group_ranks
+    is_disagg = (mode != "colocated") and (world_size > 1)
 
     # 所有进程按统一顺序创建子进程组，严格避免 NCCL/MCCL 建组死锁
     train_pg = None
@@ -757,37 +979,64 @@ def run_grpo_e2e_experiment(
             param_dtype=param_dtype,
             activation_checkpointing=activation_checkpointing,
             seed=seed,
+            model_dir=model_dir,
         )
         optimizer = torch.optim.AdamW(
-            actor_model.parameters(), lr=lr, betas=(0.9, 0.95), weight_decay=0.01, foreach=False
+            actor_model.parameters(), lr=lr, betas=(0.9, 0.95), eps=1e-6, weight_decay=0.0, foreach=False
         )
 
     if is_rollout:
-        if mode == "colocated" and actor_model is not None:
+        if mode == "colocated" and world_size == 1 and actor_model is not None:
             rollout_model = actor_model
         else:
-            rollout_model = Qwen3GRPOModel(cfg, use_activation_checkpointing=False)
-            rollout_model.init_deterministic_weights(seed=seed)
-            rollout_model = rollout_model.to(device=device, dtype=param_dtype)
+            rollout_model = _load_rollout_model(
+                cfg=cfg, device=device, param_dtype=param_dtype, seed=seed, model_dir=model_dir
+            )
 
     synchronizer = CoalescedBucketedMcclWeightSync(bucket_size_mb=bucket_size_mb)
     verifier = RuleRewardVerifier(accuracy_weight=1.0, format_weight=0.1)
-    problems = load_gsm8k_problems(gsm8k_path, limit=max(steps * prompts_per_step * 2, 32))
+    tokenizer: Any = None
+    eos_token_id = 151645
+    stop_token_ids: list[int] = [151645]
+    if model_dir is not None:
+        from transformers import AutoTokenizer
 
-    # 生成真实长尾 CoT 轨迹池
-    total_prompt_groups = steps * prompts_per_step + prompts_per_step
+        tokenizer = AutoTokenizer.from_pretrained(model_dir, trust_remote_code=True)
+        if tokenizer.eos_token_id is not None:
+            eos_token_id = int(tokenizer.eos_token_id)
+            stop_token_ids = [eos_token_id]
+        for special_tok in ("<|im_end|>", "<|endoftext|>"):
+            tid_sp = tokenizer.convert_tokens_to_ids(special_tok)
+            if isinstance(tid_sp, int) and tid_sp >= 0 and tid_sp not in stop_token_ids:
+                stop_token_ids.append(tid_sp)
+
+    # 额外预备足够题组，保证 1-step 异步流水线与 Partial Rollout 回填池始终饱满
+    total_prompt_groups = max(steps + 3, 6) * prompts_per_step + len(topo.rollout_ranks) * 2
+    problems = load_gsm8k_problems(gsm8k_path, limit=total_prompt_groups)
     total_trajs = total_prompt_groups * group_size
     cot_lengths = sample_long_tail_cot_lengths(
         total_trajs, min_len=min_cot_len, max_len=max_cot_len, seed=seed + 7
     )
 
-    def _make_trajectories(group_start: int, num_groups: int) -> list[TrajectoryState]:
+    def _encode_prompt(prob: MathProblem) -> list[int]:
+        if tokenizer is not None:
+            prompt_text = (
+                "<|im_start|>user\n"
+                "Solve the following grade-school math problem concisely step by step, "
+                "and put your final numerical answer at the end after #### .\n\n"
+                f"{prob.question}<|im_end|>\n"
+                "<|im_start|>assistant\n<think>\n\n</think>\n"
+            )
+            ids = tokenizer.encode(prompt_text, add_special_tokens=False)
+            if ids:
+                return [int(x) for x in ids]
+        return [100 + (ord(ch) % 200) for ch in prob.question[:64]]
+
+    def _make_trajectories_for_gids(gids: list[int]) -> list[TrajectoryState]:
         trajs: list[TrajectoryState] = []
-        for g_offset in range(num_groups):
-            gid = group_start + g_offset
+        for gid in gids:
             prob: MathProblem = problems[gid % len(problems)]
-            # 紧凑确定性 prompt token 编码（兼容无外部 tokenizer 离线环境）
-            p_tokens = [100 + (ord(ch) % 200) for ch in prob.question[:64]]
+            p_tokens = _encode_prompt(prob)
             for s_idx in range(group_size):
                 tid = gid * group_size + s_idx
                 trajs.append(
@@ -805,13 +1054,19 @@ def run_grpo_e2e_experiment(
 
     length_map = {tid: cot_lengths[tid] for tid in range(total_trajs)}
 
-    # 解码后端：实测真模型自回归解码（`use_real_decode=True`）或受控步进后端（执行真实前向计算块以测物理算时）
+    # 解码后端：实测真模型自回归解码（`use_real_decode=True`）或受控步进后端
     def _build_backend() -> Any:
         if use_real_decode and rollout_model is not None:
+            # 加载真实预训练权重时放开自然 EOS 终止以产生真实 GSM8K CoT 与长尾分布
+            forced_lens = None if model_dir is not None else length_map
             return NativeAutoregressiveBackend(
-                rollout_model, device=device, target_lengths=length_map
+                rollout_model,
+                device=device,
+                eos_token_id=eos_token_id,
+                stop_token_ids=stop_token_ids,
+                temperature=0.7 if model_dir is not None else 0.8,
+                target_lengths=forced_lens,
             )
-        # 在默认快速压测路径下，每解码 32 步调用一次真实模型微前向以触发真实 GPU 算力负载
         step_counter = [0]
 
         def _gpu_decode_tick(active_bsz: int) -> None:
@@ -824,84 +1079,127 @@ def run_grpo_e2e_experiment(
         return DeterministicStreamBackend(target_lengths=length_map, step_compute_fn=_gpu_decode_tick)
 
     backend = _build_backend()
+    num_rollout_ranks = max(len(topo.rollout_ranks), 1)
+    my_roll_idx = topo.rollout_ranks.index(rank) if is_rollout else -1
+
+    # 将全局 prompts_per_step 题组均衡分片到各 Rollout 卡
+    def _local_gids_for_round(group_start: int, num_groups: int) -> list[int]:
+        if not is_rollout:
+            return []
+        return [
+            group_start + off
+            for off in range(num_groups)
+            if (off % num_rollout_ranks) == my_roll_idx
+        ]
+
+    local_target_groups = (
+        max(1, (prompts_per_step + num_rollout_ranks - 1 - my_roll_idx) // num_rollout_ranks)
+        if is_rollout
+        else 0
+    )
     bulk_sched = BulkSyncRolloutScheduler(backend=backend, group_size=group_size)
     partial_sched = PartialRolloutScheduler(
         backend=backend,
         group_size=group_size,
-        max_active_slots=max(prompts_per_step * group_size // max(len(topo.rollout_ranks), 1), group_size),
+        max_active_slots=max(local_target_groups * group_size, group_size),
         step_budget=partial_step_budget,
         max_staleness=2,
     )
-    if scheduler_mode == "partial_rollout":
-        partial_sched.enqueue_trajectories(_make_trajectories(0, total_prompt_groups))
+    if is_rollout and scheduler_mode == "partial_rollout":
+        my_all_gids = [g for g in range(total_prompt_groups) if (g % num_rollout_ranks) == my_roll_idx]
+        partial_sched.enqueue_trajectories(_make_trajectories_for_gids(my_all_gids))
 
-    reports: list[GRPOStepReport] = []
     next_group_cursor = 0
 
-    def _run_one_grpo_step(step_idx: int) -> GRPOStepReport:
+    def _run_local_rollout(policy_ver: int, step_idx: int) -> tuple[list[dict[str, Any]], float, float]:
+        """仅在 Rollout 角色卡上执行本地分片采样与规则奖励核验，返回紧凑轨迹载荷与 `(rollout_ms, bubble_ratio)`。"""
         nonlocal next_group_cursor
-        runtime.synchronize()
-        t_step0 = time.perf_counter()
+        if not is_rollout:
+            return [], 0.0, 0.0
 
-        # ---------------- 1. Rollout 采样阶段 ----------------
+        runtime.synchronize()
         t_r0 = time.perf_counter()
         if scheduler_mode == "bulk_sync":
-            batch_trajs = _make_trajectories(next_group_cursor, prompts_per_step)
+            gids = _local_gids_for_round(next_group_cursor, prompts_per_step)
             next_group_cursor += prompts_per_step
-            groups, r_metrics = bulk_sched.run_round(batch_trajs, policy_version=step_idx)
+            if gids:
+                groups, r_metrics = bulk_sched.run_round(_make_trajectories_for_gids(gids), policy_version=policy_ver)
+                bubble = r_metrics.bubble_ratio
+            else:
+                groups, bubble = [], 0.0
         else:
             groups, r_metrics = partial_sched.run_round(
-                policy_version=step_idx,
-                target_completed_groups=prompts_per_step,
-                drain_all=(step_idx == steps - 1 and partial_sched.num_in_flight < prompts_per_step * group_size),
+                policy_version=policy_ver,
+                target_completed_groups=local_target_groups,
+                drain_all=False,
             )
-            # 若首轮预算内尚未凑齐完整组，继续推进直至拿到至少 1 个完整组供本步训练
             while not groups and partial_sched.num_in_flight > 0:
                 more_groups, more_m = partial_sched.run_round(
-                    policy_version=step_idx, target_completed_groups=prompts_per_step
+                    policy_version=policy_ver, target_completed_groups=local_target_groups
                 )
                 groups.extend(more_groups)
                 r_metrics = more_m
+            bubble = r_metrics.bubble_ratio
         runtime.synchronize()
         rollout_ms = (time.perf_counter() - t_r0) * 1e3
 
-        # ---------------- 2. 规则奖励校验与 GRPO 组内优势归一化 ----------------
-        flat_trajs: list[TrajectoryState] = [tr for g in groups for tr in g]
-        rewards_list: list[float] = []
-        accs_list: list[float] = []
-        for idx_t, tr in enumerate(flat_trajs):
-            # 构造与轨迹对应的可校验 CoT 文本（随步数递增体现策略改进趋势，真实调用 RuleRewardVerifier 解析）
-            is_hit = ((tr.traj_id + step_idx) % 3 != 0)
-            ans_str = tr.gold_answer if is_hit else f"{tr.traj_id % 97 + 1}"
-            text = f"Step-by-step reasoning ({tr.generated_len} tokens).\n#### {ans_str}"
-            bd = verifier.score_one(text, tr.gold_answer)
-            rewards_list.append(bd.total_reward)
-            accs_list.append(bd.accuracy_reward)
+        payload: list[dict[str, Any]] = []
+        for g in groups:
+            g_rewards: list[float] = []
+            g_accs: list[float] = []
+            for tr in g:
+                if use_real_decode and tokenizer is not None:
+                    gen_text = tokenizer.decode(tr.generated_tokens, skip_special_tokens=True)
+                else:
+                    is_hit = ((tr.traj_id + step_idx) % 3 != 0)
+                    ans_str = tr.gold_answer if is_hit else f"{tr.traj_id % 97 + 1}"
+                    gen_text = f"Step-by-step reasoning ({tr.generated_len} tokens).\n#### {ans_str}"
+                bd = verifier.score_one(gen_text, tr.gold_answer)
+                g_rewards.append(bd.total_reward)
+                g_accs.append(bd.accuracy_reward)
 
-        rewards_t = torch.tensor(rewards_list, dtype=torch.float32)
-        advs_t = compute_grpo_advantages(rewards_t, group_size=group_size, normalize_std=True)
-
-        # 构造 SequenceItem（确保所有训练卡可复现一致样本切分）
-        seq_items: list[SequenceItem] = []
-        for idx_t, tr in enumerate(flat_trajs):
-            full_ids = torch.tensor(
-                [tok % cfg.vocab_size for tok in tr.current_full_tokens], dtype=torch.long
+            advs = compute_grpo_advantages(
+                torch.tensor(g_rewards, dtype=torch.float32), group_size=len(g), normalize_std=True
             )
-            old_lp = torch.tensor(tr.generated_log_probs, dtype=torch.float32)
-            seq_items.append(
+            for idx_in_g, tr in enumerate(g):
+                payload.append(
+                    {
+                        "sample_id": tr.traj_id,
+                        "group_id": tr.group_id,
+                        "full_tokens": [tok % cfg.vocab_size for tok in tr.current_full_tokens],
+                        "prompt_len": len(tr.prompt_tokens),
+                        "response_len": tr.generated_len,
+                        "old_log_probs": list(tr.generated_log_probs),
+                        "advantage": float(advs[idx_in_g].item()),
+                        "reward": g_rewards[idx_in_g],
+                        "accuracy": g_accs[idx_in_g],
+                    }
+                )
+        return payload, rollout_ms, bubble
+
+    def _payload_to_seq_items(all_payload: list[dict[str, Any]]) -> list[SequenceItem]:
+        items: list[SequenceItem] = []
+        for row in all_payload:
+            if row["response_len"] <= 0:
+                continue
+            old_lp = torch.tensor(row["old_log_probs"], dtype=torch.float32)
+            items.append(
                 SequenceItem(
-                    sample_id=tr.traj_id,
-                    group_id=tr.group_id,
-                    input_ids=full_ids,
-                    prompt_len=len(tr.prompt_tokens),
-                    response_len=tr.generated_len,
-                    advantage=float(advs_t[idx_t].item()),
+                    sample_id=int(row["sample_id"]),
+                    group_id=int(row["group_id"]),
+                    input_ids=torch.tensor(row["full_tokens"], dtype=torch.long),
+                    prompt_len=int(row["prompt_len"]),
+                    response_len=int(row["response_len"]),
+                    advantage=float(row["advantage"]),
                     old_log_probs=old_lp,
                     ref_log_probs=old_lp.clone(),
                 )
             )
+        return items
 
-        # ---------------- 3. 训练端跨卡负载均衡 + Actor GRPO 反传 ----------------
+    def _run_local_train(all_payload: list[dict[str, Any]]) -> tuple[float, float, dict[str, float]]:
+        """在 Train 角色卡上按策略均衡切分轨迹并执行 FSDP2 Actor GRPO 更新。"""
+        seq_items = _payload_to_seq_items(all_payload)
         assign_strat: Literal["naive_contiguous", "greedy_tokens", "lpt_l2"] = (
             "naive_contiguous" if pack_strategy == "padded" else pack_strategy
         )
@@ -909,76 +1207,250 @@ def run_grpo_e2e_experiment(
             seq_items, num_ranks=len(topo.train_ranks), strategy=assign_strat
         )
         bal = compute_balance_metrics(assignments, strategy=pack_strategy)
-
         loss_stats = {"loss": 0.0, "kl": 0.0, "clip_fraction": 0.0}
+        if not (is_train and actor_model is not None and optimizer is not None):
+            return 0.0, bal.l2_imbalance_ratio, loss_stats
+
+        runtime.synchronize()
         t_tr0 = time.perf_counter()
-        if is_train and actor_model is not None and optimizer is not None:
-            train_local_idx = topo.train_ranks.index(rank)
-            my_items = assignments[train_local_idx]
-            if my_items:
-                actor_model.train()
-                optimizer.zero_grad(set_to_none=True)
+        train_local_idx = topo.train_ranks.index(rank)
+        my_items = assignments[train_local_idx]
+        # 若个别训练卡因样本数少于卡数分得空片，借用 1 条零优势样本保持 FSDP2 集合通信严格对齐
+        if not my_items and seq_items:
+            dummy = seq_items[0]
+            my_items = [
+                SequenceItem(
+                    sample_id=dummy.sample_id,
+                    group_id=dummy.group_id,
+                    input_ids=dummy.input_ids,
+                    prompt_len=dummy.prompt_len,
+                    response_len=dummy.response_len,
+                    advantage=0.0,
+                    old_log_probs=dummy.old_log_probs,
+                    ref_log_probs=dummy.ref_log_probs,
+                )
+            ]
+
+        if my_items:
+            actor_model.train()
+            optimizer.zero_grad(set_to_none=True)
+            # 按最大单卡 token 数决定所有训练卡完全一致的微批拆分数（避免 6P2T 2 卡训练 OOM 且保证 FSDP2 步数对齐）
+            max_rank_tokens = max((sum(it.total_len for it in r_it) for r_it in assignments), default=0)
+            min_rank_seqs = min((max(len(r_it), 1) for r_it in assignments), default=1)
+            max_mb_tokens = 3600
+            n_chunks = max(1, min(min_rank_seqs, math.ceil(max_rank_tokens / max_mb_tokens)))
+            chunks = [my_items[c::n_chunks] for c in range(n_chunks)]
+            total_my_seqs = float(len(my_items))
+            acc_loss, acc_kl, acc_clip = 0.0, 0.0, 0.0
+
+            for chunk_items in chunks:
+                if not chunk_items:
+                    continue
                 if pack_strategy == "padded":
-                    padded_b = collate_padded_sequences(my_items, device=device)
+                    padded_b = collate_padded_sequences(chunk_items, device=device)
                     logp = actor_model.compute_padded_log_probs(padded_b)
-                    loss, loss_stats = compute_grpo_loss_padded(logp, padded_b, beta_kl=beta_kl)
+                    c_loss, c_stats = compute_grpo_loss_padded(logp, padded_b, beta_kl=beta_kl)
                 else:
-                    packed_b = pack_sequences(my_items, device=device)
+                    packed_b = pack_sequences(chunk_items, device=device)
                     logp = actor_model.compute_packed_log_probs(packed_b, varlen_backend="per_seq")
-                    loss, loss_stats = compute_grpo_loss_packed(logp, packed_b, beta_kl=beta_kl)
-                loss.backward()
-                optimizer.step()
+                    c_loss, c_stats = compute_grpo_loss_packed(logp, packed_b, beta_kl=beta_kl)
+                if not math.isfinite(float(c_loss.detach().item())):
+                    raise RuntimeError(f"GRPO 训练出现非有限 loss: {c_stats}")
+                w = float(len(chunk_items)) / total_my_seqs
+                (c_loss * w).backward()
+                acc_loss += c_stats["loss"] * w
+                acc_kl += c_stats["kl"] * w
+                acc_clip += c_stats["clip_fraction"] * w
+
+            loss_stats = {"loss": acc_loss, "kl": acc_kl, "clip_fraction": acc_clip}
+            torch.nn.utils.clip_grad_norm_(actor_model.parameters(), max_norm=1.0, foreach=False)
+            optimizer.step()
         runtime.synchronize()
         train_ms = (time.perf_counter() - t_tr0) * 1e3
+        return train_ms, bal.l2_imbalance_ratio, loss_stats
 
-        # ---------------- 4. 跨进程分桶 MCCL 权重热同步 ----------------
-        sync_m: WeightSyncMetrics | None = None
-        if mode != "colocated":
-            if is_sync_member or is_train:
-                sync_m = synchronizer.sync(
-                    actor_model=actor_model if is_train else None,
-                    rollout_model=rollout_model if is_rollout else None,
-                    device=device,
-                    src_rank=topo.sync_src_rank,
-                    sync_group=sync_pg,
-                    in_sync_group=is_sync_member,
-                    verify=(step_idx == steps - 1),
+    def _gather_all_ranks(local_obj: Any) -> list[Any]:
+        if dist.is_initialized() and world_size > 1:
+            gathered: list[Any] = [None] * world_size
+            dist.all_gather_object(gathered, local_obj)
+            return gathered
+        return [local_obj]
+
+    # Disaggregated 1-Step 异步流水线预热：预先产出 Batch 0 供 Step 0 训练卡立即消费
+    pending_batch: list[dict[str, Any]] = []
+    if is_disagg:
+        init_payload, _, _ = _run_local_rollout(policy_ver=0, step_idx=0)
+        gathered_init = _gather_all_ranks(init_payload)
+        pending_batch = [row for part in gathered_init for row in part]
+        if dist.is_initialized():
+            dist.barrier()
+
+    reports: list[GRPOStepReport] = []
+
+    def _run_one_grpo_step(step_idx: int, is_final_step: bool = False) -> GRPOStepReport:
+        nonlocal pending_batch
+        runtime.synchronize()
+        if dist.is_initialized():
+            dist.barrier()
+        t_step0 = time.perf_counter()
+
+        if not is_disagg:
+            # Colocated（或单卡）：Rollout -> 聚合轨迹 -> FSDP2 8 卡训练 -> 本地 Reshard 严格串行
+            local_payload, local_roll_ms, local_bubble = _run_local_rollout(
+                policy_ver=step_idx, step_idx=step_idx
+            )
+            gathered_r = _gather_all_ranks(
+                {"payload": local_payload, "roll_ms": local_roll_ms, "bubble": local_bubble}
+            )
+            train_payload = [row for g in gathered_r for row in g["payload"]]
+            roll_ms = max((g["roll_ms"] for g in gathered_r), default=0.0)
+            roll_parts = [g["bubble"] for i, g in enumerate(gathered_r) if i in topo.rollout_ranks]
+            bubble_ratio = sum(roll_parts) / max(len(roll_parts), 1)
+
+            local_train_ms, l2_imb, local_loss_stats = _run_local_train(train_payload)
+            gathered_t = _gather_all_ranks({"train_ms": local_train_ms, "loss_stats": local_loss_stats})
+            train_ms = max((g["train_ms"] for g in gathered_t), default=0.0)
+            loss_vals = [g["loss_stats"] for i, g in enumerate(gathered_t) if i in topo.train_ranks]
+            mean_loss = sum(x["loss"] for x in loss_vals) / max(len(loss_vals), 1)
+            mean_kl = sum(x["kl"] for x in loss_vals) / max(len(loss_vals), 1)
+            mean_clip = sum(x["clip_fraction"] for x in loss_vals) / max(len(loss_vals), 1)
+
+            sync_ms, sync_bw, sync_diff = 0.0, 0.0, 0.0
+            if (
+                world_size > 1
+                and actor_model is not None
+                and rollout_model is not None
+                and rollout_model is not actor_model
+            ):
+                sync_ms, sync_bw = _reshard_colocated_actor_to_rollout(actor_model, rollout_model, device)
+            scored_payload = train_payload
+        else:
+            # Disaggregated（4P4T / 6P2T）：Rollout 卡生产 Batch_{t+1} 与 Train 卡训练 Batch_t 真实硬件并行重叠
+            if is_rollout:
+                local_payload, local_roll_ms, local_bubble = _run_local_rollout(
+                    policy_ver=step_idx, step_idx=step_idx + 1
                 )
+                local_train_ms, l2_imb, local_loss_stats = 0.0, 1.0, {"loss": 0.0, "kl": 0.0, "clip_fraction": 0.0}
+            else:
+                local_payload, local_roll_ms, local_bubble = [], 0.0, 0.0
+                local_train_ms, l2_imb, local_loss_stats = _run_local_train(pending_batch)
+
+            gathered_step = _gather_all_ranks(
+                {
+                    "payload": local_payload,
+                    "roll_ms": local_roll_ms,
+                    "bubble": local_bubble,
+                    "train_ms": local_train_ms,
+                    "l2_imb": l2_imb,
+                    "loss_stats": local_loss_stats,
+                }
+            )
+            scored_payload = pending_batch
+            next_payload = [row for g in gathered_step for row in g["payload"]]
+            pending_batch = next_payload
+
+            roll_ms = max((gathered_step[r]["roll_ms"] for r in topo.rollout_ranks), default=0.0)
+            bubble_ratio = sum(gathered_step[r]["bubble"] for r in topo.rollout_ranks) / max(len(topo.rollout_ranks), 1)
+            train_ms = max((gathered_step[r]["train_ms"] for r in topo.train_ranks), default=0.0)
+            l2_imb = gathered_step[topo.train_ranks[0]]["l2_imb"]
+            loss_vals = [gathered_step[r]["loss_stats"] for r in topo.train_ranks]
+            mean_loss = sum(x["loss"] for x in loss_vals) / max(len(loss_vals), 1)
+            mean_kl = sum(x["kl"] for x in loss_vals) / max(len(loss_vals), 1)
+            mean_clip = sum(x["clip_fraction"] for x in loss_vals) / max(len(loss_vals), 1)
+
+            # 跨 Switch 分桶 MCCL 权重热同步（Train Switch 1 -> Rollout Switch 0）；纯同步计时不含 CPU SHA-256
+            sync_m = synchronizer.sync(
+                actor_model=actor_model if is_train else None,
+                rollout_model=rollout_model if is_rollout else None,
+                device=device,
+                src_rank=topo.sync_src_rank,
+                sync_group=sync_pg,
+                in_sync_group=is_sync_member,
+                verify=False,
+            )
+            sync_gathered = _gather_all_ranks(
+                {
+                    "sync_ms": sync_m.total_sync_ms,
+                    "bw": sync_m.effective_bw_gbps,
+                }
+            )
+            src_sync = sync_gathered[topo.sync_src_rank]
+            sync_ms, sync_bw, sync_diff = src_sync["sync_ms"], src_sync["bw"], 0.0
+
         runtime.synchronize()
         if dist.is_initialized():
             dist.barrier()
 
         total_step_ms = (time.perf_counter() - t_step0) * 1e3
-        gen_toks = sum(tr.generated_len for tr in flat_trajs)
+
+        # 终步在计完真实单步耗时后单独执行全参逐字节 SHA-256 零误差校验，避免 CPU 哈希污染步时
+        if is_disagg and is_final_step:
+            from .weight_sync import (
+                DTensor as _DTensor,
+                _compare_distributed_digests,
+                compute_weights_byte_digest,
+            )
+            import hashlib as _hashlib
+
+            if dist.is_initialized():
+                if rank == topo.sync_src_rank and actor_model is not None:
+                    my_dig, my_s = compute_weights_byte_digest(actor_model.named_parameters())
+                elif is_train and actor_model is not None and not is_sync_member:
+                    for _, p in actor_model.named_parameters():
+                        if _DTensor is not None and isinstance(p, _DTensor):
+                            _ = p.full_tensor()
+                    my_dig, my_s = "", 0.0
+                elif is_rollout and rollout_model is not None:
+                    my_dig, my_s = compute_weights_byte_digest(rollout_model.named_parameters())
+                else:
+                    my_dig, my_s = _hashlib.sha256().hexdigest(), 0.0
+                local_diff = 0.0
+                if is_sync_member:
+                    local_diff, _ = _compare_distributed_digests(
+                        my_dig, my_s, topo.sync_src_rank, sync_pg, device
+                    )
+                diff_gathered = _gather_all_ranks(local_diff)
+                sync_diff = float(diff_gathered[topo.sync_src_rank])
+        gen_toks = sum(int(row["response_len"]) for row in scored_payload)
+        mean_rew = (
+            sum(float(row["reward"]) for row in scored_payload) / max(len(scored_payload), 1)
+            if scored_payload
+            else 0.0
+        )
+        mean_acc = (
+            sum(float(row["accuracy"]) for row in scored_payload) / max(len(scored_payload), 1)
+            if scored_payload
+            else 0.0
+        )
         return GRPOStepReport(
             step=step_idx,
             mode=mode,
             scheduler=scheduler_mode,
             pack_strategy=pack_strategy,
-            rollout_ms=round(rollout_ms, 3),
+            rollout_ms=round(roll_ms, 3),
             train_ms=round(train_ms, 3),
-            weight_sync_ms=round(sync_m.total_sync_ms, 3) if sync_m is not None else 0.0,
+            weight_sync_ms=round(sync_ms, 3),
             total_step_ms=round(total_step_ms, 3),
-            rollout_bubble_ratio=r_metrics.bubble_ratio,
-            l2_imbalance_ratio=bal.l2_imbalance_ratio,
+            rollout_bubble_ratio=round(bubble_ratio, 4),
+            l2_imbalance_ratio=round(l2_imb, 4),
             generated_tokens=gen_toks,
             e2e_tokens_per_sec=round(gen_toks / max(total_step_ms / 1e3, 1e-9), 2),
-            mean_reward=round(float(rewards_t.mean().item()) if rewards_t.numel() > 0 else 0.0, 4),
-            mean_accuracy=round(sum(accs_list) / max(len(accs_list), 1), 4),
-            grpo_loss=round(loss_stats["loss"], 6),
-            kl_div=round(loss_stats["kl"], 6),
-            clip_fraction=round(loss_stats["clip_fraction"], 4),
-            weight_sync_bw_gbps=sync_m.effective_bw_gbps if sync_m is not None else 0.0,
-            weight_sync_max_diff=sync_m.max_abs_diff if sync_m is not None else 0.0,
+            mean_reward=round(mean_rew, 4),
+            mean_accuracy=round(mean_acc, 4),
+            grpo_loss=round(mean_loss, 6),
+            kl_div=round(mean_kl, 6),
+            clip_fraction=round(mean_clip, 4),
+            weight_sync_bw_gbps=round(sync_bw, 3),
+            weight_sync_max_diff=round(sync_diff, 7),
         )
 
     if trace_gz_path is not None:
         # 先跑 1 步热身，再采集 2 步稳态 Perfetto Trace 并安全退出
-        _run_one_grpo_step(0)
+        _run_one_grpo_step(0, is_final_step=False)
         trace_step = [1]
 
         def _profile_tick() -> None:
-            _run_one_grpo_step(trace_step[0])
+            _run_one_grpo_step(trace_step[0], is_final_step=False)
             trace_step[0] += 1
 
         export_kineto_trace_and_maybe_exit(
@@ -991,8 +1463,15 @@ def run_grpo_e2e_experiment(
         )
 
     for s in range(steps):
-        rep = _run_one_grpo_step(s)
+        rep = _run_one_grpo_step(s, is_final_step=(s == steps - 1))
         reports.append(rep)
+
+    # 释放显存，便于同一脚本中顺序评测多种编排模式（colocated / 4p4t / 6p2t）
+    del actor_model, rollout_model, optimizer
+    if runtime.device_type == "musa" and hasattr(torch, "musa"):
+        torch.musa.empty_cache()
+    elif runtime.device_type == "cuda":
+        torch.cuda.empty_cache()
 
     return reports
 

@@ -136,23 +136,26 @@ class DeterministicStreamBackend:
 
 
 class NativeAutoregressiveBackend:
-    """原生 MUSA/CUDA/CPU 自回归推理后端（带增量 KV Cache 与前缀续写能力）。"""
+    """原生 MUSA/CUDA/CPU 自回归推理后端（带按前缀长度分桶的批量增量 KV Cache 与前缀续写能力）。"""
 
     def __init__(
         self,
         model: torch.nn.Module,
         device: torch.device,
         eos_token_id: int = 151645,
+        stop_token_ids: Sequence[int] | None = None,
         temperature: float = 0.8,
         target_lengths: dict[int, int] | None = None,
     ) -> None:
         self.model = model
         self.device = device
         self.eos_token_id = int(eos_token_id)
+        self.stop_token_ids = set(int(x) for x in (stop_token_ids or (eos_token_id,)))
         self.temperature = max(float(temperature), 1e-4)
         self.target_lengths = target_lengths or {}
         # 每条轨迹的 KV Cache 按 (traj_id, policy_version) 缓存；权重更新后自动触发前缀重算
-        self._kv_cache: dict[int, tuple[int, Any]] = {}
+        # 缓存格式：(policy_version, kv_len, list[(k[1,H_kv,L,D], v[1,H_kv,L,D])])
+        self._kv_cache: dict[int, tuple[int, int, list[tuple[torch.Tensor, torch.Tensor]]]] = {}
 
     def invalidate_cache(self, traj_id: int | None = None) -> None:
         if traj_id is None:
@@ -170,56 +173,108 @@ class NativeAutoregressiveBackend:
             return []
 
         self.model.eval()
-        results: list[tuple[int, float, bool]] = []
-        # 将需要同一步前向的轨迹按是否已缓存最新前缀分别处理；
-        # 当模型实现了 forward_decode_step(input_ids, past_kv) 时走 O(1) 增量 KV 解码
         has_kv_api = hasattr(self.model, "forward_with_kv")
+        out_map: dict[int, tuple[int, float, bool]] = {}
 
-        for traj in active_trajs:
-            cached = self._kv_cache.get(traj.traj_id)
-            if has_kv_api:
-                if cached is None or cached[0] != policy_version:
-                    # 首次进入或策略权重版本已刷新：用完整 prompt + 已生成前缀重建 KV Cache
-                    full_ids = torch.tensor(
-                        [traj.current_full_tokens], dtype=torch.long, device=self.device
-                    )
-                    logits, past_kv = self.model.forward_with_kv(full_ids, past_key_values=None)
-                    traj.kv_prefix_len = len(traj.current_full_tokens)
-                else:
-                    last_tok = torch.tensor(
-                        [[traj.current_full_tokens[-1]]], dtype=torch.long, device=self.device
-                    )
-                    logits, past_kv = self.model.forward_with_kv(last_tok, past_key_values=cached[1])
-                    traj.kv_prefix_len = len(traj.current_full_tokens)
-                self._kv_cache[traj.traj_id] = (policy_version, past_kv)
-                last_logits = logits[0, -1, :].float()
-            else:
+        if not has_kv_api:
+            for traj in active_trajs:
                 full_ids = torch.tensor(
                     [traj.current_full_tokens], dtype=torch.long, device=self.device
                 )
                 logits = self.model(full_ids)
                 last_logits = logits[0, -1, :].float()
+                out_map[traj.traj_id] = self._sample_one(traj, last_logits)
+            return [out_map[tr.traj_id] for tr in active_trajs]
 
-            scaled = last_logits / self.temperature
-            log_probs = torch.log_softmax(scaled, dim=-1)
-            probs = torch.exp(log_probs)
-            tok_id = int(torch.multinomial(probs, num_samples=1).item())
-            tok_logp = float(log_probs[tok_id].item())
+        # 1. 将待 Prefill / 前缀重建轨迹与已命中同版本 KV Cache 的增量解码轨迹分离
+        prefill_buckets: dict[tuple[int, ...], list[TrajectoryState]] = {}
+        decode_trajs: list[TrajectoryState] = []
 
-            next_len = len(traj.generated_tokens) + 1
-            forced_len = self.target_lengths.get(traj.traj_id)
-            if forced_len is not None:
-                reached_eos = next_len >= min(forced_len, traj.max_new_tokens)
-                if reached_eos:
-                    tok_id = self.eos_token_id
+        for traj in active_trajs:
+            cached = self._kv_cache.get(traj.traj_id)
+            if cached is None or cached[0] != policy_version:
+                key = tuple(traj.current_full_tokens)
+                prefill_buckets.setdefault(key, []).append(traj)
             else:
-                reached_eos = (tok_id == self.eos_token_id) or (next_len >= traj.max_new_tokens)
+                decode_trajs.append(traj)
 
+        # 2. 相同前缀的 GRPO 组内多条轨迹仅执行 1 次 Prefill，共享初始 KV Cache（减少 G 倍 Prefill 算力）
+        for full_seq, trajs in prefill_buckets.items():
+            full_ids = torch.tensor([list(full_seq)], dtype=torch.long, device=self.device)
+            logits, past_kv = self.model.forward_with_kv(full_ids, past_key_values=None)
+            last_logits = logits[0, -1, :].float()
+            kv_len = len(full_seq)
+            for traj in trajs:
+                traj.kv_prefix_len = kv_len
+                self._kv_cache[traj.traj_id] = (policy_version, kv_len, past_kv)
+                out_map[traj.traj_id] = self._sample_one(traj, last_logits)
+
+        # 3. 异构长度连续批处理（Continuous Batching）：所有已缓存活跃槽位合并为单次 [B, 1] 权重读取
+        if decode_trajs:
+            if hasattr(self.model, "forward_with_kv_varlen"):
+                last_toks = torch.tensor(
+                    [[tr.current_full_tokens[-1]] for tr in decode_trajs],
+                    dtype=torch.long,
+                    device=self.device,
+                )
+                per_slot_kvs = [self._kv_cache[tr.traj_id][2] for tr in decode_trajs]
+                logits, updated_slots = self.model.forward_with_kv_varlen(last_toks, per_slot_kvs)
+                last_logits_b = logits[:, -1, :].float()
+                for bi, traj in enumerate(decode_trajs):
+                    new_kv_len = self._kv_cache[traj.traj_id][1] + 1
+                    traj.kv_prefix_len = new_kv_len
+                    self._kv_cache[traj.traj_id] = (policy_version, new_kv_len, updated_slots[bi])
+                    out_map[traj.traj_id] = self._sample_one(traj, last_logits_b[bi])
+            else:
+                decode_buckets: dict[int, list[TrajectoryState]] = {}
+                for traj in decode_trajs:
+                    decode_buckets.setdefault(self._kv_cache[traj.traj_id][1], []).append(traj)
+                for kv_len, trajs in decode_buckets.items():
+                    last_toks = torch.tensor(
+                        [[tr.current_full_tokens[-1]] for tr in trajs], dtype=torch.long, device=self.device
+                    )
+                    num_layers = len(self._kv_cache[trajs[0].traj_id][2])
+                    batched_past: list[tuple[torch.Tensor, torch.Tensor]] = []
+                    for li in range(num_layers):
+                        ks = torch.cat([self._kv_cache[tr.traj_id][2][li][0] for tr in trajs], dim=0)
+                        vs = torch.cat([self._kv_cache[tr.traj_id][2][li][1] for tr in trajs], dim=0)
+                        batched_past.append((ks, vs))
+
+                    logits, new_batched_kv = self.model.forward_with_kv(last_toks, past_key_values=batched_past)
+                    new_kv_len = kv_len + 1
+                    last_logits_b = logits[:, -1, :].float()
+                    for bi, traj in enumerate(trajs):
+                        traj.kv_prefix_len = new_kv_len
+                        per_traj_kv = [
+                            (new_batched_kv[li][0][bi : bi + 1], new_batched_kv[li][1][bi : bi + 1])
+                            for li in range(num_layers)
+                        ]
+                        self._kv_cache[traj.traj_id] = (policy_version, new_kv_len, per_traj_kv)
+                        out_map[traj.traj_id] = self._sample_one(traj, last_logits_b[bi])
+
+        return [out_map[tr.traj_id] for tr in active_trajs]
+
+    def _sample_one(self, traj: TrajectoryState, last_logits: torch.Tensor) -> tuple[int, float, bool]:
+        scaled = last_logits / self.temperature
+        sample_log_probs = torch.log_softmax(scaled, dim=-1)
+        probs = torch.exp(sample_log_probs)
+        tok_id = int(torch.multinomial(probs, num_samples=1).item())
+        # 存储与训练端对齐的未缩放（T=1.0）策略对数概率，避免温标不一致引入虚假 KL 偏移
+        raw_log_probs = torch.log_softmax(last_logits, dim=-1)
+        tok_logp = float(raw_log_probs[tok_id].item())
+
+        next_len = len(traj.generated_tokens) + 1
+        forced_len = self.target_lengths.get(traj.traj_id)
+        if forced_len is not None:
+            reached_eos = next_len >= min(forced_len, traj.max_new_tokens)
             if reached_eos:
-                self._kv_cache.pop(traj.traj_id, None)
-            results.append((tok_id, tok_logp, reached_eos))
+                tok_id = self.eos_token_id
+        else:
+            reached_eos = (tok_id in self.stop_token_ids) or (next_len >= traj.max_new_tokens)
 
-        return results
+        if reached_eos:
+            self._kv_cache.pop(traj.traj_id, None)
+        return tok_id, tok_logp, reached_eos
 
 
 class VllmRolloutAdapter:

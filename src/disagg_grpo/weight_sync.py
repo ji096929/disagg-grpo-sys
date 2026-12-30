@@ -378,7 +378,8 @@ def _compare_distributed_digests(
     local_diff = 0.0 if local_bitwise else max(abs(my_checksum - float(src_sum_t.item())), 1e-12)
 
     exact_flag = torch.tensor([1 if local_bitwise else 0], dtype=torch.int32, device=device)
-    diff_t = torch.tensor([local_diff], dtype=torch.float64, device=device)
+    # MTT S4000 MCCL 在 float64 ReduceOp.MAX 上存在返回 1.000 的已知缺陷，归约最大值统一使用 float32
+    diff_t = torch.tensor([local_diff], dtype=torch.float32, device=device)
     dist.all_reduce(exact_flag, op=dist.ReduceOp.MIN, group=sync_group)
     dist.all_reduce(diff_t, op=dist.ReduceOp.MAX, group=sync_group)
     return float(diff_t.item()), bool(exact_flag.item() == 1)
@@ -434,8 +435,6 @@ class DiskStagingWeightSync(BaseWeightSynchronizer):
 
         total_bytes = 0
         num_params = 0
-        src_hasher = hashlib.sha256()
-        src_sum = 0.0
 
         t_pack0 = time.perf_counter()
         if is_src:
@@ -446,12 +445,7 @@ class DiskStagingWeightSync(BaseWeightSynchronizer):
                 full_t = materialize_full_tensor(p)
                 total_bytes += int(full_t.numel()) * int(full_t.element_size())
                 num_params += 1
-                cpu_t = full_t.cpu()
-                cpu_sd[name] = cpu_t
-                if verify:
-                    src_hasher.update(name.encode("utf-8"))
-                    src_hasher.update(tensor_to_flat_uint8(cpu_t).numpy().tobytes())
-                    src_sum += float(cpu_t.float().sum().item())
+                cpu_sd[name] = full_t.cpu()
         elif actor_model is not None:
             # 非源训练卡协同参与 FSDP2 full_tensor 集合聚合后即时丢弃
             for _, p in actor_model.named_parameters():
@@ -462,6 +456,10 @@ class DiskStagingWeightSync(BaseWeightSynchronizer):
         if not in_sync_group:
             _sync_device(device)
             total_ms = (time.perf_counter() - t_start) * 1e3
+            if verify and actor_model is not None:
+                for _, p in actor_model.named_parameters():
+                    if DTensor is not None and isinstance(p, DTensor):
+                        _ = p.full_tensor()
             return WeightSyncMetrics(
                 mode=self.mode_name,
                 bucket_size_mb=0.0,
@@ -522,12 +520,12 @@ class DiskStagingWeightSync(BaseWeightSynchronizer):
                     dict(actor_model.named_parameters()), dict(rollout_model.named_parameters())
                 )
             elif dist.is_initialized():
-                if is_src:
-                    my_dig, my_s = src_hasher.hexdigest(), src_sum
+                if is_src and actor_model is not None:
+                    my_dig, my_s = compute_weights_byte_digest(actor_model.named_parameters())
                 elif rollout_model is not None:
                     my_dig, my_s = compute_weights_byte_digest(rollout_model.named_parameters())
                 else:
-                    my_dig, my_s = src_hasher.hexdigest(), 0.0
+                    my_dig, my_s = hashlib.sha256().hexdigest(), 0.0
                 max_diff, exact = _compare_distributed_digests(my_dig, my_s, src_rank, sync_group, device)
 
         total_gb = total_bytes / (1024**3)
@@ -585,18 +583,12 @@ class PerTensorMcclWeightSync(BaseWeightSynchronizer):
         comm_s = 0.0
         unpack_s = 0.0
         peak_bytes = 0
-        src_hasher = hashlib.sha256()
-        src_sum = 0.0
 
         for meta in metas:
             peak_bytes = max(peak_bytes, meta.nbytes)
             tp0 = time.perf_counter()
             if is_src:
                 buf = materialize_full_tensor(actor_map[meta.name]).to(device=device).contiguous()
-                if verify:
-                    src_hasher.update(meta.name.encode("utf-8"))
-                    src_hasher.update(tensor_to_flat_uint8(buf).cpu().numpy().tobytes())
-                    src_sum += float(buf.float().sum().item())
             elif actor_model is not None and not in_sync_group:
                 # 非源 FSDP2 训练卡按一致顺序协同聚合后即时丢弃
                 _ = materialize_full_tensor(actor_map[meta.name])
@@ -630,17 +622,23 @@ class PerTensorMcclWeightSync(BaseWeightSynchronizer):
 
         max_diff = 0.0
         exact = True
-        if verify and in_sync_group:
+        if verify:
             if not dist.is_initialized() and actor_model is not None and rollout_model is not None:
                 max_diff, exact = verify_weight_sync_exactness(actor_map, rollout_map)
             elif dist.is_initialized():
-                if is_src:
-                    my_dig, my_s = src_hasher.hexdigest(), src_sum
+                if is_src and actor_model is not None:
+                    my_dig, my_s = compute_weights_byte_digest(actor_model.named_parameters())
+                elif actor_model is not None and not in_sync_group:
+                    for _, p in actor_model.named_parameters():
+                        if DTensor is not None and isinstance(p, DTensor):
+                            _ = p.full_tensor()
+                    my_dig, my_s = "", 0.0
                 elif rollout_model is not None:
                     my_dig, my_s = compute_weights_byte_digest(rollout_model.named_parameters())
                 else:
-                    my_dig, my_s = src_hasher.hexdigest(), 0.0
-                max_diff, exact = _compare_distributed_digests(my_dig, my_s, src_rank, sync_group, device)
+                    my_dig, my_s = hashlib.sha256().hexdigest(), 0.0
+                if in_sync_group:
+                    max_diff, exact = _compare_distributed_digests(my_dig, my_s, src_rank, sync_group, device)
 
         total_gb = total_bytes / (1024**3)
         return WeightSyncMetrics(
@@ -735,8 +733,6 @@ class CoalescedBucketedMcclWeightSync(BaseWeightSynchronizer):
         partial_staging: dict[str, torch.Tensor] = {}
         materialized_cache: dict[str, torch.Tensor] = {}
         seen_non_src: set[str] = set()
-        src_hasher = hashlib.sha256() if (is_src and verify) else None
-        src_sum_acc = [0.0]
 
         for bucket in plan:
             tp0 = time.perf_counter()
@@ -747,8 +743,8 @@ class CoalescedBucketedMcclWeightSync(BaseWeightSynchronizer):
                     param_lookup=actor_map,
                     buffer=active_view,
                     materialized_cache=materialized_cache,
-                    digest_hasher=src_hasher,
-                    checksum_acc=src_sum_acc if verify else None,
+                    digest_hasher=None,
+                    checksum_acc=None,
                 )
             elif actor_model is not None and not in_sync_group:
                 # 非源 FSDP2 训练卡：对每个首次遇到的参数协同触发 1 次 full_tensor()，随即释放
@@ -788,17 +784,23 @@ class CoalescedBucketedMcclWeightSync(BaseWeightSynchronizer):
 
         max_diff = 0.0
         exact = True
-        if verify and in_sync_group:
+        if verify:
             if not dist.is_initialized() and actor_model is not None and rollout_model is not None:
                 max_diff, exact = verify_weight_sync_exactness(actor_map, rollout_map)
             elif dist.is_initialized():
-                if is_src and src_hasher is not None:
-                    my_dig, my_s = src_hasher.hexdigest(), src_sum_acc[0]
+                if is_src and actor_model is not None:
+                    my_dig, my_s = compute_weights_byte_digest(actor_model.named_parameters())
+                elif actor_model is not None and not in_sync_group:
+                    for _, p in actor_model.named_parameters():
+                        if DTensor is not None and isinstance(p, DTensor):
+                            _ = p.full_tensor()
+                    my_dig, my_s = "", 0.0
                 elif rollout_model is not None:
                     my_dig, my_s = compute_weights_byte_digest(rollout_model.named_parameters())
                 else:
                     my_dig, my_s = hashlib.sha256().hexdigest(), 0.0
-                max_diff, exact = _compare_distributed_digests(my_dig, my_s, src_rank, sync_group, device)
+                if in_sync_group:
+                    max_diff, exact = _compare_distributed_digests(my_dig, my_s, src_rank, sync_group, device)
 
         total_gb = total_bytes / (1024**3)
         return WeightSyncMetrics(
