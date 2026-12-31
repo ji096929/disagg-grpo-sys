@@ -1,0 +1,117 @@
+{
+  "config": {
+    "task": "math",
+    "modes": [
+      "partial_clipped_s4",
+      "partial_unclipped_s4"
+    ],
+    "ablation_arms": [
+      "partial_clipped_s4",
+      "partial_unclipped_s4"
+    ],
+    "arms": [
+      {
+        "arm_name": "partial_clipped_s4",
+        "scheduler": "partial_rollout",
+        "max_staleness": 4,
+        "is_clip_max": 2.0
+      },
+      {
+        "arm_name": "partial_unclipped_s4",
+        "scheduler": "partial_rollout",
+        "max_staleness": 4,
+        "is_clip_max": 0.0
+      }
+    ],
+    "out_prefix": "05c_is_stress_ablation",
+    "topology": "disagg_4p4t",
+    "rollout_backend": "vllm",
+    "pack_strategy": "hybrid_cost",
+    "steps": 15,
+    "prompts_per_step": 8,
+    "group_size": 8,
+    "max_tokens": 1536,
+    "eval_max_tokens": 1536,
+    "max_model_len": 3072,
+    "max_tokens_per_pack": 3072,
+    "partial_budget": 192,
+    "max_staleness": 2,
+    "clip_eps": 0.2,
+    "is_clip_max": 2.0,
+    "beta_kl": 0.005,
+    "lr": 1e-05
+  },
+  "dataset_split": {
+    "split_source": "separate_files",
+    "train_path": "/root/autodl-tmp/phase4_project/datasets/math_train.jsonl",
+    "eval_path": "/root/autodl-tmp/phase4_project/datasets/math500/test.jsonl",
+    "num_train": 350,
+    "num_eval": 150,
+    "train_min_level": 3,
+    "eval_min_level": 1
+  },
+  "summaries": [
+    {
+      "mode": "partial_clipped_s4",
+      "scheduler": "partial_rollout",
+      "configured_max_staleness": 4,
+      "configured_is_clip_max": 2.0,
+      "task": "math",
+      "topology": "disagg_4p4t",
+      "steps": 15,
+      "total_elapsed_s": 3137.86,
+      "mean_rollout_ms": 92648.28,
+      "mean_train_ms": 81315.98,
+      "mean_refit_ms": 2917.15,
+      "mean_rollout_share_pct": 51.41,
+      "mean_effective_step_speedup": 1.8085,
+      "mean_bubble_ratio": 0.1001,
+      "mean_kl_div": 0.07086,
+      "mean_clip_frac": 0.0299,
+      "mean_max_is_ratio": 2.47883,
+      "global_max_is_ratio": 4.45906,
+      "mean_p99_is_ratio": 1.17979,
+      "mean_is_capped_frac": 0.00018,
+      "mean_grad_norm": 0.3419,
+      "max_grad_norm": 0.8693,
+      "max_staleness_observed": 2,
+      "mean_staleness_observed": 0.874,
+      "step0_eval_acc": 0.7533,
+      "final_eval_acc": 0.72,
+      "eval_acc_delta": -0.0333,
+      "step0_level_3_5_acc": 0.6436,
+      "final_level_3_5_acc": 0.6139
+    },
+    {
+      "mode": "partial_unclipped_s4",
+      "scheduler": "partial_rollout",
+      "configured_max_staleness": 4,
+      "configured_is_clip_max": 0.0,
+      "task": "math",
+      "topology": "disagg_4p4t",
+      "steps": 15,
+      "total_elapsed_s": 2966.38,
+      "mean_rollout_ms": 88586.84,
+      "mean_train_ms": 75137.88,
+      "mean_refit_ms": 2917.99,
+      "mean_rollout_share_pct": 52.2,
+      "mean_effective_step_speedup": 1.7739,
+      "mean_bubble_ratio": 0.1043,
+      "mean_kl_div": 0.02457,
+      "mean_clip_frac": 0.01,
+      "mean_max_is_ratio": 2.24899,
+      "global_max_is_ratio": 5.25033,
+      "mean_p99_is_ratio": 1.12702,
+      "mean_is_capped_frac": 0.0,
+      "mean_grad_norm": 0.2585,
+      "max_grad_norm": 0.5232,
+      "max_staleness_observed": 2,
+      "mean_staleness_observed": 0.875,
+      "step0_eval_acc": 0.7533,
+      "final_eval_acc": 0.7867,
+      "eval_acc_delta": 0.0334,
+      "step0_level_3_5_acc": 0.6436,
+      "final_level_3_5_acc": 0.703
+    }
+  ]
+}

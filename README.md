@@ -10,7 +10,7 @@
 
 | 实验维度 | 关键实测结论（全部严格对齐 `results/s4000_8gpu/` 原始数据） | 原始证据 |
 | :--- | :--- | :--- |
-| **2048-tok 长思维链三臂离策略因果消融（Phase 5 `05b`）** | `4P+4T` 活体双引擎在 `max_tokens=2048`（Rollout 占比升至 `61.88%` 成为关键瓶颈，20 步、`lr=2e-6`, `β_KL=0.01`）下对比 `bulk_sync` / `partial_clipped_s2` / `partial_unclipped_s4`：**`partial_clipped_s2`** 将 Rollout 气泡由 `58.82%` 压至 **`14.09%`（`4.17×`）**（`unclipped_s4` 达 `13.94% / 4.22×`），步均 Rollout 由 `134.56 s` 降至 **`92.13 s`（`1.461×`）**，20 步总墙钟由 `4,666.2 s` 压至 **`3,813.9 s`（`-18.3%`，净省 `852.3 s`）**，留出 `MATH-500` 总体 **`76.00% → 79.33%`（`+3.33 pp`）**、L3–5 **`65.35% → 70.30%`（`+4.95 pp`）**；诚实测出保守学习率下 `p99_is_ratio = 1.074–1.078`、`global_max_is_ratio ≤ 1.79 < 2.0`，故 `unclipped_s4` 未崩盘但呈现更高峰值梯度（`0.7164` vs `0.4248`）与 Step 10→20 轻微回撤（`82.0% → 80.0%`） | [05b_grpo_2048_ablation_steps.csv](results/s4000_8gpu/05b_grpo_2048_ablation_steps.csv) / [05b_grpo_2048_ablation_eval.csv](results/s4000_8gpu/05b_grpo_2048_ablation_eval.csv) / [05b_grpo_2048_ablation_summary.json](results/s4000_8gpu/05b_grpo_2048_ablation_summary.json) |
+| **2048-tok 长思维链三臂消融（`05b`）与高异步 `IS > 2.0` 压力边界（`05c`）** | `4P+4T` 活体双引擎在 `max_tokens=2048`（Rollout 占比升至 `61.88%` 成为关键瓶颈，20 步、`lr=2e-6`, `β_KL=0.01`）下对比 `bulk_sync` / `partial_clipped_s2` / `partial_unclipped_s4`：**`partial_clipped_s2`** 将 Rollout 气泡由 `58.82%` 压至 **`14.09%`（`4.17×`）**（`unclipped_s4` 达 `13.94% / 4.22×`），步均 Rollout 由 `134.56 s` 降至 **`92.13 s`（`1.461×`）**，20 步总墙钟由 `4,666.2 s` 压至 **`3,813.9 s`（`-18.3%`，净省 `852.3 s`）**，留出 `MATH-500` 总体 **`76.00% → 79.33%`（`+3.33 pp`）**、L3–5 **`65.35% → 70.30%`（`+4.95 pp`）**；进一步在 **`05c` 压力测试**（`lr=1e-5, β_KL=0.005, max_tokens=1536, 15 步`）将 `global_max_is_ratio` 推至 **`4.46 / 5.25`**，实证在 `staleness ≤ 2`、`is_capped_frac ≤ 0.086%` 的稀疏尾部下，标准 PPO-clip（`0.2`）+ `grad_clip=1.0` 已吸收 `IS=5.25` 尾部，`lr=1e-5` 引发的 KL 漂移（`0.220`）才是主导退化因素，未出现“仅靠 IS 上限裁剪即赢”的虚假剪刀差 | [05b_grpo_2048_ablation_summary.json](results/s4000_8gpu/05b_grpo_2048_ablation_summary.json) / [05c_is_stress_ablation_steps.csv](results/s4000_8gpu/05c_is_stress_ablation_steps.csv) / [05c_is_stress_ablation_eval.csv](results/s4000_8gpu/05c_is_stress_ablation_eval.csv) / [05c_is_stress_ablation_summary.json](results/s4000_8gpu/05c_is_stress_ablation_summary.json) |
 | **活体双引擎 4P+4T Perfetto Trace 取证（Phase 5 `04b`）** | 实采活体 `vLLM V1 (GPU 0–3) + FSDP2 (GPU 4–7) + MCCL Refit` 全链路 Perfetto Trace（`grpo_vllm_fsdp_4p4t.trace.json.gz`, `10.12 MiB` gzip 离线归档）：以亚毫秒级单调时钟锚点 `__disagg_grpo_clock_anchor__` 融合 **`493,029` 条事件**（`492,756` Kineto + `273` 叠加事件）、**`38,610` 条真实 MUSA GPU 核函数**与 **`10` 条跨引擎进程轨**；单步串行等效 **`81.64 s`**（`31.78 s` Rollout + `46.93 s` Train + `2.93 s` Refit @ `5.198 GB/s`），实测并发重叠仅 **`49.95 s`（`1.634×` 重叠加速，隐藏 `31.69 s`）** | [grpo_vllm_fsdp_4p4t_trace_summary.json](results/s4000_8gpu/grpo_vllm_fsdp_4p4t_trace_summary.json) |
 | **活体双引擎跨引擎 MCCL 权重热同步（Phase 4）** | 真实 8 卡 `vLLM V1 + FSDP2` 活体协同（实证 MUSA `is_sleep_mode_available() == False`，构成训推分离硬性动机）：经 `StatelessProcessGroup + PyNcclCommunicator + worker_extension_cls` 零磁盘热更 `15.26 GiB`（399 张量），**512 MiB 分桶 MCCL 耗时 `2,910.4 ms`（`4P+4T`, `10.0×` vs 磁盘 `29.05 s`） / `1,881.2 ms`（`6P+2T`, `17.3×` vs 磁盘 `32.46 s`）**；`vLLM load_weights` 由 `447.4 ms` 压至 **`97.0 ms`（`4.6×`）**；峰值暂存由 `15.26 GiB / 1.16 GiB` 封顶至 **`256 MiB`**；严格验证更新前 `PreDiff = 4.88e-4 > 0` → 更新后 `qkv_proj`/`gate_up_proj` 拆回全 399 张量 **`PostDiff = 0.0`（位级一致）**；`block_size=32` 解锁原生 C++ FlashAttn，活体 Rollout 吞吐跃升至 **`584.1–732.8 tok/s`（`2.07×–2.64×` vs Phase-3 PyTorch）** | [04_vllm_fsdp_disagg.csv](results/s4000_8gpu/04_vllm_fsdp_disagg.csv) / [04_vllm_fsdp_disagg.json](results/s4000_8gpu/04_vllm_fsdp_disagg.json) |
 | **40 步官方 `hendrycks_math` + `MATH-500` 收敛验证（Phase 4）** | 4P+4T 活体双引擎跑满 40 步官方 `hendrycks_math` L3–5（`16 prompts × G=8 = 128 轨迹/步`, `max_tokens=1024`, `lr=1e-6`, `IS clip=2.0`, `max_staleness=2`）：固定 150 题留出集 `MATH-500` 上 **`partial_rollout` 最终达 `76.67%`（`+2.67 pp` vs Step 0），L3–5 难题达 `66.34%`（`+2.97 pp`）**，持平并反超 `bulk_sync`（`74.00%` / `62.38%`）；同时将 Rollout 长尾气泡由 `38.19%` 压至 **`13.35%`（`-65.0% / 2.86×`）**、40 步净省墙钟 **`406 s`**（`9,295 → 8,889 s`），全程 `KL` 均值仅 **`0.00124`**（`< 0.0044`，Clip `0.11%`），证实零离策略精度退化 | [05_grpo_convergence_eval.csv](results/s4000_8gpu/05_grpo_convergence_eval.csv) / [05_grpo_convergence_steps.csv](results/s4000_8gpu/05_grpo_convergence_steps.csv) / [05_grpo_convergence_summary.json](results/s4000_8gpu/05_grpo_convergence_summary.json) |
@@ -186,7 +186,7 @@ flowchart LR
 
 ---
 
-### 8. Phase 5 实验 05b & 04b：2048-tok 长思维链三臂离策略因果消融与活体双引擎 Perfetto Trace 取证
+### 8. Phase 5 / 5.5 实验 05b / 05c & 04b：2048-tok 长思维链三臂消融、高异步 `IS > 2.0` 压力边界与活体双引擎 Perfetto Trace 取证
 
 ![Phase5活体双引擎2048长思维链三臂因果消融与Perfetto并发时间轴](docs/figures/fig7_grpo_2048_ablation_and_trace.png)
 
@@ -204,6 +204,20 @@ Phase 4（`max_tokens=1024`）中 `4P+4T` 训练侧与推理侧耗时接近（`1
 > 1. **长 CoT 瓶颈切换直接兑现端到端加速**：在 `2048`-tok 下 `bulk_sync` 长尾气泡高达 **`58.82%`**，Rollout 占据 `61.88%` 关键路径；**`partial_clipped_s2`** 将气泡压缩 **`4.17×`**（至 `14.09%`）、步均 Rollout 加速 **`1.461×`**（`134.56 → 92.13 s`），端到端 20 步总墙钟直降 **`-18.3%`**（净省 **`852.3 s`**），留出集 `MATH-500` 增益与 `bulk_sync` 严格持平（总体 `+3.33 pp`、难题 `+4.95 pp`）。
 > 2. **保守学习率下的诚实离策略边界（为何 `partial_unclipped_s4` 未发散崩溃）**：在保守 RLVR 超参（`lr=2e-6`, `β_KL=0.01`, `20 步`）下，三臂的 `mean_p99_is_ratio` 均落在 `1.074–1.078`，且 `global_max_is_ratio` 最高仅 `1.788 < 2.0`（`is_capped_frac = 0.0`），因此放开 IS 上限的 `partial_unclipped_s4` 并未发生策略崩溃；但它展现出更高的峰值梯度范数（**`0.7164`** vs `bulk_sync` `0.4248` / `clipped_s2` `0.6921`）以及留出集 Step 10→20 的轻微回撤波动（`82.00% → 80.00%`，其中 L1–2 由 `100.0% → 95.92%`）。这实证了**保守学习率 RLVR 本身对轻度滞后具有一定韧性，而 `IS` 上限裁剪的工程价值在于充当高学习率或长程漂移场景下的尾部风险护栏**。
 > 3. **注①（原始数据实测滞后披露）**：`partial_clipped_s2` 配置 `max_staleness=2`，但原始步骤日志（[05b_grpo_2048_ablation_steps.csv](results/s4000_8gpu/05b_grpo_2048_ablation_steps.csv)）在 Step 8 观测到 `max_staleness = 3`（单条跨步在途轨迹在步界恰好完成结算所致，其余步均 `≤ 2`，20 步均值 `0.950`），此处按原始数据如实记录。
+
+#### 8.1.1 实验 05c：高异步 `IS > 2.0` 压力边界实证（[05c_is_stress_ablation_summary.json](results/s4000_8gpu/05c_is_stress_ablation_summary.json)）
+
+由于 `05b` 在保守超参（`lr=2e-6, β_KL=0.01`）下全过程 `global_max_is_ratio ≤ 1.788 < 2.0`，Phase 5.5 进一步构造高离策略压力实验 `05c`——将学习率上调 `5×` 至 **`lr = 1e-5`**、将 KL 惩罚减半至 **`β_KL = 0.005`**（`4P+4T`, `15 步`, `8 prompts × G=8 = 64 轨迹/步`, `max_tokens=1536`, `partial_budget=192`, `configured_max_staleness=4`, `clip_eps=0.2`, `grad_clip=1.0`），正面对比 **`partial_clipped_s4`（`IS ≤ 2.0`）** 与 **`partial_unclipped_s4`（无 IS 上限）**，检验显式 `IS` 裁剪的真实生效边界（[05c_is_stress_ablation_steps.csv](results/s4000_8gpu/05c_is_stress_ablation_steps.csv) / [05c_is_stress_ablation_eval.csv](results/s4000_8gpu/05c_is_stress_ablation_eval.csv)）：
+
+| 消融臂（15 步 `4P+4T`, `lr=1e-5, β_KL=0.005`） | 总墙钟 (s) | 步均 Rollout / Train / Refit (s) | 气泡占比 | `p99_IS` / 全局 `max_IS` | `is_capped_frac` 均值 / 峰值 | `KL` 均值 / 峰值 | 均 / 峰值 `GradNorm` | 均 / 最大实测 `Staleness` | 留出 `MATH-500` Step 0 → 5 → 10 → 15 | 留出 `L3–5` Step 0 → 15 |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| `partial_clipped_s4` (`s≤4, IS≤2.0`) | 3,137.86 | 92.65 / 81.32 / 2.92 | 10.01% | `1.180` / **`4.459`** | `0.018%` / **`0.086%`** | `0.0709` / **`0.2200`** | `0.3419` / `0.8693` | `0.874` / `2` | `75.33% → 79.33% → 74.00% → 72.00%` (`-3.33 pp`) | `64.36% → 61.39%` (`-2.97 pp`) |
+| `partial_unclipped_s4` (`s≤4, 无 IS 上限`) | 2,966.38 | 88.59 / 75.14 / 2.92 | 10.43% | `1.127` / **`5.250`** | `0.000%` / `0.000%` | `0.0246` / `0.0555` | `0.2585` / `0.5232` | `0.875` / `2` | `75.33% → 77.33% → 79.33% → 78.67%` (`+3.34 pp`) | `64.36% → 70.30%` (`+5.94 pp`) |
+
+> **诚实科学边界解读（为何 `staleness ≤ 2` 下未出现“加 IS 裁剪赢、不加崩盘”的剪刀差）**：
+> 1. **`IS > 2.0` 尾部已成功击穿，但占比极度稀疏**：双臂全局 `max_IS` 分别触及 **`4.46`** 与 **`5.25`**，但落入 `IS > 2.0` 区间的 token 比例极低（`partial_clipped_s4` 15 步均值仅 `0.018%`，单步峰值 **`≤ 0.086%`**，出现在 Step 14）。
+> 2. **标准 PPO-Clip + `grad_clip=1.0` 已足以吸收稀疏 `IS=5.25` 尾部**：受 `partial_budget=192` 与 `max_tokens=1536` 响应分布制约，在途轨迹最多跨越 1–2 次权重同步即完成结算（双臂实测 `max_staleness = 2`、均值 `0.874–0.875`）。在此中等滞后区间内，GRPO 既有的**标准 PPO 代理比率裁剪（`clip_eps=0.2`）与全局梯度范数裁剪（`grad_clip=1.0`）**已经有效兜住稀有的 `IS=5.25` 尾部 token（`partial_unclipped_s4` 全程峰值梯度仅 `0.5232`，未发散且最终留出集稳步提升至 `78.67% / +3.34 pp`）。
+> 3. **高学习率下的 KL 漂移而非 `IS` 尾部主导了 `clipped_s4` 后段退化**：在激进学习率 `lr=1e-5` 与低 KL 权重 `β_KL=0.005` 下，策略漂移本身成为首要不稳定源——`partial_clipped_s4` 在 Step 5 达到 `79.33%` 后，于 Step 10 评测滑落至 `74.00%`（此时 `KL` 升至 `0.0672`），并在 Step 11–13 迅速演进至 **`KL = 0.2200`** 峰值（`clip_frac=14.79%`，格式准确率由 `90.00%` 跌至 `79.33%`，最终 `72.00%`）。这一反例诚实确立了**离策略 RLVR 的双重边界**：当实测 `staleness ≤ 2` 且 `IS > 2.0` 仅占 `< 0.1%` 稀疏尾部时，控制学习率与 KL 散度比单独加紧 `IS` 上限更具决定性；显式 `IS` 上限护栏的独立正向增益预计只有在更大规模异步管线（实测 `staleness ≥ 4–8`、显著比例 token 越界）中才会显现。
 
 #### 8.2 实验 04b：活体双引擎（`vLLM V1 + FSDP2`）`4P+4T` Perfetto Trace 全链路取证（[grpo_vllm_fsdp_4p4t_trace_summary.json](results/s4000_8gpu/grpo_vllm_fsdp_4p4t_trace_summary.json)）
 
@@ -242,7 +256,7 @@ disagg-grpo-sys/
 ├── docs/
 │   ├── figures/                               # 7 张 220-DPI 高清中文分析图 (fig1..fig7)
 │   └── interview_prep_cn.md                   # RL Infra 简历写法、17 道高频深挖题与吸收手册
-├── results/s4000_8gpu/                        # 8×MTT S4000 原始 CSV/JSON 实测数据 (01..05b 含 02b 与 04b trace_summary)
+├── results/s4000_8gpu/                        # 8×MTT S4000 原始 CSV/JSON 实测数据 (01..05c 含 02b 与 04b trace_summary)
 ├── src/disagg_grpo/
 │   ├── reward_verifier.py                     # GSM8K/MATH-500 规则解析 + 格式奖励 + GRPO 组内优势归一化
 │   ├── varlen_packer.py                       # Padding-Free 打包 + Greedy/L²/Roofline hybrid_cost + 精确 GRPO Loss/KL/IS 统计
@@ -306,12 +320,16 @@ python benchmarks/05_bench_grpo_convergence.py \
   --task math --steps 40 --modes bulk_sync partial_rollout \
   --out-dir results/s4000_8gpu
 
-# 6. Phase 5：活体双引擎 4P+4T Perfetto Trace 采集（04b）与 2048-tok 三臂 Off-Policy 因果消融（05b）
+# 6. Phase 5 / 5.5：活体双引擎 4P+4T Perfetto Trace 采集（04b）、2048-tok 三臂消融（05b）与高异步 IS 压力边界（05c）
 python benchmarks/04b_capture_dual_engine_trace.py --out-dir results/s4000_8gpu
 python benchmarks/05_bench_grpo_convergence.py \
   --task math --steps 20 --max-tokens 2048 --eval-max-tokens 2048 --lr 2e-6 \
   --ablation-arms bulk_sync partial_clipped_s2 partial_unclipped_s4 \
   --out-prefix 05b_grpo_2048_ablation --out-dir results/s4000_8gpu
+python benchmarks/05_bench_grpo_convergence.py \
+  --task math --steps 15 --max-tokens 1536 --eval-max-tokens 1536 --partial-budget 192 \
+  --lr 1e-5 --beta-kl 0.005 --ablation-arms partial_clipped_s4 partial_unclipped_s4 \
+  --out-prefix 05c_is_stress_ablation --out-dir results/s4000_8gpu
 ```
 
 ---
