@@ -663,15 +663,23 @@ def _compute_grpo_loss_core(
     reduction: Literal["token_mean", "seq_mean"] = "seq_mean",
     is_clip_max: float | None = None,
 ) -> tuple[torch.Tensor, dict[str, float]]:
-    """GRPO PPO-Clip 代理目标（支持 Off-Policy IS 上界截断）+ 无偏 Schulman k3 KL 散度精确核算核心。"""
+    """GRPO PPO-Clip 代理目标（支持 Off-Policy IS 上界截断）+ 无偏 Schulman k3 KL 散度精确核算核心。
+
+    说明：
+    - 当 `is_clip_max` 为正数（如 `2.0`）时，在标准 PPO 裁剪 `[1 - clip_eps_low, 1 + clip_eps_high]` 之外
+      额外施加重要性采样上界截断（Dual-Clip / Truncated IS），防止负优势高陈旧度离策略样本
+      （`A < 0` 且 `r >> 1`）绕过 `min(r*A, clip(r)*A)` 引发梯度爆炸；
+    - 当 `is_clip_max is None` 或 `is_clip_max <= 0.0` 时，关闭额外 IS 上界截断，仅保留标准 PPO-clip。
+    """
     mask_f = loss_mask.float()
     valid_tokens = mask_f.sum().clamp_min(1.0)
 
     # 在屏蔽位置将对数概率差置零，避免 exp 溢出污染反向梯度
     log_ratio = torch.where(loss_mask, policy_log_probs.float() - old_log_probs.float(), torch.zeros_like(mask_f))
     raw_ratio = torch.exp(log_ratio.clamp(min=-10.0, max=10.0))
-    # Off-Policy Importance Sampling 上界保护：防止负优势离策略样本（A < 0 且 ratio >> 1）绕过 PPO min 引发梯度爆炸
-    ratio = raw_ratio.clamp(max=float(is_clip_max)) if is_clip_max is not None else raw_ratio
+    # Off-Policy Importance Sampling 上界保护：仅当 is_clip_max > 0 时启用，<= 0 或 None 时彻底关闭
+    use_is_cap = (is_clip_max is not None) and (float(is_clip_max) > 0.0)
+    ratio = raw_ratio.clamp(max=float(is_clip_max)) if use_is_cap else raw_ratio
     clipped_ratio = torch.clamp(ratio, 1.0 - clip_eps_low, 1.0 + clip_eps_high)
 
     adv = advantages.float()
@@ -706,12 +714,29 @@ def _compute_grpo_loss_core(
     with torch.no_grad():
         is_clipped = ((raw_ratio < (1.0 - clip_eps_low)) | (raw_ratio > (1.0 + clip_eps_high))) & loss_mask
         clip_frac = float(is_clipped.float().sum().item() / valid_tokens.item())
+        valid_raw = raw_ratio[loss_mask]
+        if valid_raw.numel() > 0:
+            max_is_ratio = float(valid_raw.max().item())
+            sorted_raw = torch.sort(valid_raw.float()).values
+            p99_idx = min(int(0.99 * (sorted_raw.numel() - 1)), sorted_raw.numel() - 1)
+            p99_is_ratio = float(sorted_raw[p99_idx].item())
+        else:
+            max_is_ratio = 1.0
+            p99_is_ratio = 1.0
+        if use_is_cap:
+            is_capped = (raw_ratio > float(is_clip_max)) & loss_mask
+            is_capped_frac = float(is_capped.float().sum().item() / valid_tokens.item())
+        else:
+            is_capped_frac = 0.0
 
     stats = {
         "loss": float(loss.detach().item()),
         "pg_loss": float(mean_pg.detach().item()),
         "kl": float(mean_kl.detach().item()),
         "clip_fraction": clip_frac,
+        "max_is_ratio": max_is_ratio,
+        "p99_is_ratio": p99_is_ratio,
+        "is_capped_frac": is_capped_frac,
         "valid_response_tokens": float(valid_tokens.item()),
     }
     return loss, stats

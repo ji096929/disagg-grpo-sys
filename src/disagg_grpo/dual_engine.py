@@ -116,6 +116,11 @@ def _scoped_env(overrides: dict[str, str]):
                 os.environ[k] = old_v
 
 
+def _now_mono_us() -> float:
+    """跨进程一致的主机单调时钟（微秒），用于对齐 Perfetto 多引擎时间轴与 Kineto Trace。"""
+    return time.perf_counter_ns() / 1000.0
+
+
 def _device_stream(device: torch.device) -> Any:
     if device.type == "musa" and hasattr(torch, "musa"):
         s = torch.musa.current_stream(device)
@@ -408,11 +413,18 @@ def _rollout_worker_main(
                     resp_q.put({"status": "ok", "worker_idx": worker_idx, "result": res[0] if res else {}})
 
                 elif cmd == "recv_buckets":
+                    t_rec0 = _now_mono_us()
                     res = llm.collective_rpc(
                         "grpo_receive_weight_buckets",
                         args=(msg["bucket_jobs"], int(msg.get("src_rank", 0))),
                     )
-                    resp_q.put({"status": "ok", "worker_idx": worker_idx, "result": res[0] if res else {}})
+                    t_rec1 = _now_mono_us()
+                    out_r = dict(res[0]) if res else {}
+                    out_r["worker_idx"] = worker_idx
+                    out_r["gpu_id"] = gpu_id
+                    out_r["t_start_us"] = t_rec0
+                    out_r["t_end_us"] = t_rec1
+                    resp_q.put({"status": "ok", "worker_idx": worker_idx, "result": out_r})
 
                 elif cmd == "recv_single_batch":
                     res = llm.collective_rpc(
@@ -449,13 +461,17 @@ def _rollout_worker_main(
                         vllm_inputs = list(msg["prompts"])
 
                     t0 = time.perf_counter()
+                    t_gen0_us = _now_mono_us()
                     outputs = llm.generate(vllm_inputs, sampling_params=sp, use_tqdm=False)
+                    t_gen1_us = _now_mono_us()
                     wall_ms = (time.perf_counter() - t0) * 1e3
 
                     parsed: list[dict[str, Any]] = []
+                    total_gen_tokens = 0
                     for out in outputs:
                         seq = out.outputs[0]
                         tok_ids = [int(x) for x in seq.token_ids]
+                        total_gen_tokens += len(tok_ids)
                         lps: list[float] = []
                         raw_lps = getattr(seq, "logprobs", None) or []
                         for pos, tid in enumerate(tok_ids):
@@ -481,7 +497,12 @@ def _rollout_worker_main(
                         {
                             "status": "ok",
                             "worker_idx": worker_idx,
+                            "gpu_id": gpu_id,
                             "wall_ms": wall_ms,
+                            "t_start_us": t_gen0_us,
+                            "t_end_us": t_gen1_us,
+                            "num_seqs": len(parsed),
+                            "gen_tokens": total_gen_tokens,
                             "outputs": parsed,
                         }
                     )
@@ -519,6 +540,7 @@ def _rollout_worker_main(
                 )
             elif cmd == "mock_apply_buckets":
                 t0 = time.perf_counter()
+                t_rec0 = _now_mono_us()
                 partial_staging: dict[str, torch.Tensor] = {}
                 n_loaded = 0
                 total_bytes = 0
@@ -530,12 +552,17 @@ def _rollout_worker_main(
                             if name in hf_param_map:
                                 hf_param_map[name].data.copy_(tensor.to(dtype=hf_param_map[name].dtype))
                                 n_loaded += 1
+                t_rec1 = _now_mono_us()
                 load_ms = (time.perf_counter() - t0) * 1e3
                 resp_q.put(
                     {
                         "status": "ok",
                         "worker_idx": worker_idx,
                         "result": {
+                            "worker_idx": worker_idx,
+                            "gpu_id": gpu_id,
+                            "t_start_us": t_rec0,
+                            "t_end_us": t_rec1,
                             "comm_ms": 0.2 * len(msg["packed_buckets"]),
                             "load_ms": load_ms,
                             "n_tensors": n_loaded,
@@ -574,6 +601,7 @@ def _rollout_worker_main(
                 resp_q.put({"status": "ok", "worker_idx": worker_idx, "result": dig})
             elif cmd == "generate":
                 t0 = time.perf_counter()
+                t_gen0_us = _now_mono_us()
                 max_toks = int(msg.get("max_tokens", 32))
                 prompts = msg.get("prompts") or []
                 prompt_toks_list = msg.get("prompt_token_ids")
@@ -581,6 +609,7 @@ def _rollout_worker_main(
                 gold_hints = msg.get("mock_gold_answers") or []
                 policy_ver = int(msg.get("policy_version", 0))
                 parsed = []
+                total_gen_tokens = 0
                 for idx in range(n_req):
                     p_ids = (
                         list(prompt_toks_list[idx])
@@ -590,6 +619,7 @@ def _rollout_worker_main(
                     # 随 policy_version 稳步提高格式与正确率，便于本地 CPU 冒烟验证完整链路
                     gen_len = min(max_toks, 8 + ((idx * 7 + worker_idx * 5) % max(max_toks - 6, 4)))
                     tok_ids = [10 + ((idx * 13 + t * 7 + policy_ver) % max(cfg.vocab_size - 16, 8)) for t in range(gen_len)]
+                    total_gen_tokens += len(tok_ids)
                     lps = [-0.6 - 0.01 * (t % 10) for t in range(gen_len)]
                     gold = gold_hints[idx] if idx < len(gold_hints) else "42"
                     hit_correct = ((idx + policy_ver) % 3 == 0)
@@ -603,8 +633,21 @@ def _rollout_worker_main(
                             "finish_reason": "stop" if gen_len < max_toks else "length",
                         }
                     )
+                t_gen1_us = _now_mono_us()
                 wall_ms = (time.perf_counter() - t0) * 1e3 + 0.5
-                resp_q.put({"status": "ok", "worker_idx": worker_idx, "wall_ms": wall_ms, "outputs": parsed})
+                resp_q.put(
+                    {
+                        "status": "ok",
+                        "worker_idx": worker_idx,
+                        "gpu_id": gpu_id,
+                        "wall_ms": wall_ms,
+                        "t_start_us": t_gen0_us,
+                        "t_end_us": t_gen1_us,
+                        "num_seqs": len(parsed),
+                        "gen_tokens": total_gen_tokens,
+                        "outputs": parsed,
+                    }
+                )
             else:
                 raise ValueError(f"Mock Rollout worker 未知指令: {cmd!r}")
     except Exception:
@@ -736,6 +779,9 @@ def _trainer_worker_main(
             for n, p in named_param_list
         ]
         send_buf_single: torch.Tensor | None = None
+        my_gpu_id = int(train_gpu_ids[trainer_rank]) if trainer_rank < len(train_gpu_ids) else int(trainer_rank)
+        active_profiler: Any = None
+        profiler_used = False
 
         if dist.is_initialized():
             dist.barrier()
@@ -743,6 +789,7 @@ def _trainer_worker_main(
             {
                 "status": "ready",
                 "trainer_rank": trainer_rank,
+                "gpu_id": my_gpu_id,
                 "device": str(device),
                 "master_dtype": dtype_to_str(master_dtype),
                 "refit_dtype": dtype_to_str(refit_dtype),
@@ -756,6 +803,12 @@ def _trainer_worker_main(
             msg = cmd_q.get()
             cmd = msg["cmd"]
             if cmd == "shutdown":
+                if active_profiler is not None:
+                    try:
+                        active_profiler.__exit__(None, None, None)
+                    except Exception:
+                        pass
+                    active_profiler = None
                 send_buf_single = None
                 if pynccl_comm is not None:
                     del pynccl_comm
@@ -767,7 +820,77 @@ def _trainer_worker_main(
                     dist.barrier()
                     dist.destroy_process_group()
                 resp_q.put({"status": "ok", "trainer_rank": trainer_rank})
+                # torch_musa 2.11 Kineto 析构在进程正常退出阶段可能挂起：刷新队列后安全快速退出
+                if profiler_used and runtime.device_type == "musa":
+                    try:
+                        resp_q.close()
+                        resp_q.join_thread()
+                    except Exception:
+                        pass
+                    sys.stdout.flush()
+                    sys.stderr.flush()
+                    os._exit(0)
                 break
+
+            if cmd == "start_profiler":
+                _device_sync(device)
+                prof_info: dict[str, Any] = {
+                    "trainer_rank": trainer_rank,
+                    "gpu_id": my_gpu_id,
+                    "active": False,
+                    "anchor_mono_us": _now_mono_us(),
+                    "activities": [],
+                }
+                if trainer_rank == 0:
+                    if active_profiler is not None:
+                        try:
+                            active_profiler.__exit__(None, None, None)
+                        except Exception:
+                            pass
+                    acts = runtime.profiler_activities()
+                    active_profiler = torch.profiler.profile(
+                        activities=acts,
+                        record_shapes=bool(msg.get("record_shapes", True)),
+                        profile_memory=False,
+                        with_stack=False,
+                    )
+                    active_profiler.__enter__()
+                    profiler_used = True
+                    anchor_mono_us = _now_mono_us()
+                    with torch.profiler.record_function("__disagg_grpo_clock_anchor__"):
+                        _ = torch.ones(4, dtype=torch.float32).sum()
+                    prof_info["active"] = True
+                    prof_info["anchor_mono_us"] = anchor_mono_us
+                    prof_info["activities"] = [str(a) for a in acts]
+                if dist.is_initialized():
+                    dist.barrier()
+                resp_q.put({"status": "ok", "trainer_rank": trainer_rank, "result": prof_info})
+                continue
+
+            if cmd == "stop_profiler":
+                _device_sync(device)
+                stop_info: dict[str, Any] = {
+                    "trainer_rank": trainer_rank,
+                    "gpu_id": my_gpu_id,
+                    "exported": False,
+                    "raw_trace_path": None,
+                    "stop_mono_us": _now_mono_us(),
+                }
+                if trainer_rank == 0 and active_profiler is not None:
+                    raw_trace_path = str(msg["raw_trace_path"])
+                    raw_dir = os.path.dirname(raw_trace_path)
+                    if raw_dir:
+                        os.makedirs(raw_dir, exist_ok=True)
+                    active_profiler.__exit__(None, None, None)
+                    active_profiler.export_chrome_trace(raw_trace_path)
+                    active_profiler = None
+                    stop_info["exported"] = True
+                    stop_info["raw_trace_path"] = raw_trace_path
+                    stop_info["stop_mono_us"] = _now_mono_us()
+                if dist.is_initialized():
+                    dist.barrier()
+                resp_q.put({"status": "ok", "trainer_rank": trainer_rank, "result": stop_info})
+                continue
 
             if cmd == "init_refit":
                 info: dict[str, Any] = {"refit_rank": 0}
@@ -839,10 +962,12 @@ def _trainer_worker_main(
                 local_map = {local_to_hf_param_name(n): p for n, p in named_param_list}
                 _device_sync(device)
                 t_start = time.perf_counter()
+                t_refit0_us = _now_mono_us()
                 pack_ms = 0.0
                 comm_ms = 0.0
                 total_bytes = 0
                 peak_staging_bytes = 0
+                bucket_spans: list[dict[str, Any]] = []
                 max_bucket_numel = max((pl.bucket_numel for pl in plans), default=0)
                 if trainer_rank == 0 and max_bucket_numel > 0:
                     if (
@@ -862,72 +987,100 @@ def _trainer_worker_main(
                 mock_packed_out: list[tuple[torch.Tensor, list[Any]]] = []
                 stream = _device_stream(device)
 
-                for pl in plans:
-                    tp0 = time.perf_counter()
-                    buf = send_buf_single[: pl.bucket_numel] if (trainer_rank == 0 and send_buf_single is not None) else None
+                with torch.profiler.record_function("mccl_refit_bucketed_total"):
+                    for b_idx, pl in enumerate(plans):
+                        tp0 = time.perf_counter()
+                        tp_us0 = _now_mono_us()
+                        buf = send_buf_single[: pl.bucket_numel] if (trainer_rank == 0 and send_buf_single is not None) else None
 
-                    for spec in pl.param_specs:
-                        hf_name = spec[0]
-                        is_partial_spec = (len(spec) == 7)
-                        is_final_chunk = (not is_partial_spec) or bool(spec[6])
+                        with torch.profiler.record_function("mccl_refit_bucket_pack"):
+                            for spec in pl.param_specs:
+                                hf_name = spec[0]
+                                is_partial_spec = (len(spec) == 7)
+                                is_final_chunk = (not is_partial_spec) or bool(spec[6])
 
-                        if hf_name not in materialized_seen:
-                            raw_full = materialize_full_tensor(local_map[hf_name])
-                            full_t = raw_full.to(dtype=refit_dtype).contiguous() if trainer_rank == 0 else None
-                            del raw_full
-                            if is_partial_spec and not is_final_chunk:
-                                materialized_seen.add(hf_name)
-                                if trainer_rank == 0 and full_t is not None:
-                                    mat_cache[hf_name] = full_t
-                        else:
-                            full_t = mat_cache.get(hf_name) if trainer_rank == 0 else None
+                                if hf_name not in materialized_seen:
+                                    raw_full = materialize_full_tensor(local_map[hf_name])
+                                    full_t = raw_full.to(dtype=refit_dtype).contiguous() if trainer_rank == 0 else None
+                                    del raw_full
+                                    if is_partial_spec and not is_final_chunk:
+                                        materialized_seen.add(hf_name)
+                                        if trainer_rank == 0 and full_t is not None:
+                                            mat_cache[hf_name] = full_t
+                                else:
+                                    full_t = mat_cache.get(hf_name) if trainer_rank == 0 else None
 
-                        if trainer_rank == 0 and buf is not None and full_t is not None:
-                            flat = full_t.reshape(-1)
-                            if not is_partial_spec:
-                                _, _, off, numel = spec
-                                buf[off : off + numel].copy_(flat)
-                            else:
-                                _, _, off, chunk_n, p_start, p_end, _ = spec
-                                buf[off : off + chunk_n].copy_(flat[p_start:p_end])
+                                if trainer_rank == 0 and buf is not None and full_t is not None:
+                                    flat = full_t.reshape(-1)
+                                    if not is_partial_spec:
+                                        _, _, off, numel = spec
+                                        buf[off : off + numel].copy_(flat)
+                                    else:
+                                        _, _, off, chunk_n, p_start, p_end, _ = spec
+                                        buf[off : off + chunk_n].copy_(flat[p_start:p_end])
 
-                        if is_partial_spec and is_final_chunk:
-                            materialized_seen.discard(hf_name)
-                            mat_cache.pop(hf_name, None)
+                                if is_partial_spec and is_final_chunk:
+                                    materialized_seen.discard(hf_name)
+                                    mat_cache.pop(hf_name, None)
 
-                    _device_sync(device)
-                    pack_ms += (time.perf_counter() - tp0) * 1e3
-
-                    tc0 = time.perf_counter()
-                    if trainer_rank == 0 and buf is not None:
-                        total_bytes += int(buf.numel()) * buf.element_size()
-                        if backend != "mock":
-                            assert pynccl_comm is not None
-                            if stream is not None:
-                                pynccl_comm.broadcast(buf, src=0, stream=stream)
-                            else:
-                                pynccl_comm.broadcast(buf, src=0)
                             _device_sync(device)
-                        else:
-                            mock_packed_out.append((buf.detach().cpu().clone(), list(pl.param_specs)))
-                    comm_ms += (time.perf_counter() - tc0) * 1e3
+                        tp_us1 = _now_mono_us()
+                        pack_ms += (time.perf_counter() - tp0) * 1e3
+
+                        tc0 = time.perf_counter()
+                        tc_us0 = _now_mono_us()
+                        bucket_bytes = 0
+                        with torch.profiler.record_function("mccl_refit_bucket_broadcast"):
+                            if trainer_rank == 0 and buf is not None:
+                                bucket_bytes = int(buf.numel()) * buf.element_size()
+                                total_bytes += bucket_bytes
+                                if backend != "mock":
+                                    assert pynccl_comm is not None
+                                    if stream is not None:
+                                        pynccl_comm.broadcast(buf, src=0, stream=stream)
+                                    else:
+                                        pynccl_comm.broadcast(buf, src=0)
+                                    _device_sync(device)
+                                else:
+                                    mock_packed_out.append((buf.detach().cpu().clone(), list(pl.param_specs)))
+                        tc_us1 = _now_mono_us()
+                        comm_ms += (time.perf_counter() - tc0) * 1e3
+
+                        if trainer_rank == 0:
+                            bucket_spans.append(
+                                {
+                                    "bucket_idx": b_idx,
+                                    "pack_start_us": tp_us0,
+                                    "pack_end_us": tp_us1,
+                                    "comm_start_us": tc_us0,
+                                    "comm_end_us": tc_us1,
+                                    "bucket_bytes": bucket_bytes,
+                                    "num_params": len(pl.param_specs),
+                                }
+                            )
 
                 materialized_seen.clear()
                 mat_cache.clear()
                 if dist.is_initialized():
                     dist.barrier()
+                t_refit1_us = _now_mono_us()
                 total_ms = (time.perf_counter() - t_start) * 1e3
                 resp_q.put(
                     {
                         "status": "ok",
                         "trainer_rank": trainer_rank,
                         "result": {
+                            "trainer_rank": trainer_rank,
+                            "gpu_id": my_gpu_id,
+                            "t_start_us": t_refit0_us,
+                            "t_end_us": t_refit1_us,
                             "pack_ms": pack_ms,
                             "comm_ms": comm_ms,
                             "total_ms": total_ms,
                             "total_bytes": total_bytes,
                             "num_buckets": len(plans),
                             "peak_staging_mb": peak_staging_bytes / (1024.0 * 1024.0),
+                            "bucket_spans": bucket_spans if trainer_rank == 0 else None,
                             "mock_packed_buckets": mock_packed_out if backend == "mock" else None,
                         },
                     }
@@ -1085,74 +1238,102 @@ def _trainer_worker_main(
                 optimizer.zero_grad(set_to_none=True)
                 _device_sync(device)
                 t0 = time.perf_counter()
+                t_train0_us = _now_mono_us()
 
                 loss_acc = 0.0
                 pg_acc = 0.0
                 kl_acc = 0.0
                 clip_acc = 0.0
                 valid_mb = 0
-                is_clip_max = float(msg.get("is_clip_max", 2.0))
+                local_max_is_ratio = 1.0
+                local_p99_weighted = 0.0
+                local_is_capped_tokens = 0.0
+                local_valid_tokens = 0.0
+                raw_is_clip = msg.get("is_clip_max", 2.0)
+                is_clip_max: float | None = None if raw_is_clip is None else float(raw_is_clip)
 
-                for mb_idx in range(max_mb):
-                    if mb_idx < len(microbatches) and microbatches[mb_idx]:
-                        packed = pack_sequences(microbatches[mb_idx], device=device)
-                        if ref_model is not None:
-                            with torch.no_grad():
-                                ref_lp = ref_model.compute_packed_log_probs(packed, varlen_backend="per_seq")
-                            packed.ref_log_probs = torch.where(packed.loss_mask, ref_lp.float(), torch.zeros_like(ref_lp.float()))
-                        else:
-                            # 无独立参考模型时，以 old_log_probs 作锚点防单步策略剧烈漂移
-                            packed.ref_log_probs = packed.old_log_probs.clone()
+                with torch.profiler.record_function("fsdp2_grpo_train_step"):
+                    fwd_bwd_start_us = _now_mono_us()
+                    for mb_idx in range(max_mb):
+                        with torch.profiler.record_function("fsdp2_microbatch_fwd_bwd"):
+                            if mb_idx < len(microbatches) and microbatches[mb_idx]:
+                                packed = pack_sequences(microbatches[mb_idx], device=device)
+                                if ref_model is not None:
+                                    with torch.no_grad():
+                                        ref_lp = ref_model.compute_packed_log_probs(packed, varlen_backend="per_seq")
+                                    packed.ref_log_probs = torch.where(
+                                        packed.loss_mask, ref_lp.float(), torch.zeros_like(ref_lp.float())
+                                    )
+                                else:
+                                    # 无独立参考模型时，以 old_log_probs 作锚点防单步策略剧烈漂移
+                                    packed.ref_log_probs = packed.old_log_probs.clone()
 
-                        pol_lp = actor.compute_packed_log_probs(packed, varlen_backend="per_seq")
-                        # 若未提供外部行为对数概率，退化为在轨 detach
-                        if not any(it.old_log_probs is not None for it in microbatches[mb_idx]):
-                            packed.old_log_probs = torch.where(
-                                packed.loss_mask, pol_lp.detach().float(), torch.zeros_like(pol_lp.float())
-                            )
+                                pol_lp = actor.compute_packed_log_probs(packed, varlen_backend="per_seq")
+                                # 若未提供外部行为对数概率，退化为在轨 detach
+                                if not any(it.old_log_probs is not None for it in microbatches[mb_idx]):
+                                    packed.old_log_probs = torch.where(
+                                        packed.loss_mask, pol_lp.detach().float(), torch.zeros_like(pol_lp.float())
+                                    )
 
-                        # Off-Policy IS Clip：在标准 PPO-clip [1-eps, 1+eps] 外以 is_clip_max 截断极端离策略权重比
-                        loss_mb, stats = compute_grpo_loss_packed(
-                            pol_lp,
-                            packed,
-                            clip_eps_low=clip_eps,
-                            clip_eps_high=clip_eps,
-                            beta_kl=beta_kl,
-                            reduction="token_mean",
-                            is_clip_max=is_clip_max,
-                        )
-                        scaled_loss = loss_mb / float(max(len(microbatches), 1))
-                        scaled_loss.backward()
-                        loss_acc += float(stats["loss"])
-                        pg_acc += float(stats["pg_loss"])
-                        kl_acc += float(stats["kl"])
-                        clip_acc += float(stats["clip_fraction"])
-                        valid_mb += 1
-                    else:
-                        # 空槽位虚拟零梯度前反传：必须与 if 分支按完全一致顺序调用 ref_model 与 actor，
-                        # 确保 FSDP2 各卡的 AllGather / ReduceScatter 集合通信严格对齐不发生错位碰撞！
-                        dummy_item = SequenceItem(
-                            sample_id=-1,
-                            group_id=-1,
-                            input_ids=torch.tensor([1, 2, 3, 4], dtype=torch.long),
-                            prompt_len=2,
-                            response_len=2,
-                            advantage=0.0,
-                        )
-                        dummy_packed = pack_sequences([dummy_item], device=device)
-                        if ref_model is not None:
-                            with torch.no_grad():
-                                _ = ref_model.compute_packed_log_probs(dummy_packed, varlen_backend="per_seq")
-                        dummy_lp = actor.compute_packed_log_probs(dummy_packed, varlen_backend="per_seq")
-                        (dummy_lp.float().sum() * 0.0).backward()
+                                # Off-Policy IS Clip：在标准 PPO-clip [1-eps, 1+eps] 外按 is_clip_max (>0) 截断极端离策略权重比
+                                loss_mb, stats = compute_grpo_loss_packed(
+                                    pol_lp,
+                                    packed,
+                                    clip_eps_low=clip_eps,
+                                    clip_eps_high=clip_eps,
+                                    beta_kl=beta_kl,
+                                    reduction="token_mean",
+                                    is_clip_max=is_clip_max,
+                                )
+                                scaled_loss = loss_mb / float(max(len(microbatches), 1))
+                                scaled_loss.backward()
+                                loss_acc += float(stats["loss"])
+                                pg_acc += float(stats["pg_loss"])
+                                kl_acc += float(stats["kl"])
+                                clip_acc += float(stats["clip_fraction"])
+                                mb_toks = float(stats["valid_response_tokens"])
+                                local_max_is_ratio = max(local_max_is_ratio, float(stats["max_is_ratio"]))
+                                local_p99_weighted += float(stats["p99_is_ratio"]) * mb_toks
+                                local_is_capped_tokens += float(stats["is_capped_frac"]) * mb_toks
+                                local_valid_tokens += mb_toks
+                                valid_mb += 1
+                            else:
+                                # 空槽位虚拟零梯度前反传：必须与 if 分支按完全一致顺序调用 ref_model 与 actor，
+                                # 确保 FSDP2 各卡的 AllGather / ReduceScatter 集合通信严格对齐不发生错位碰撞！
+                                dummy_item = SequenceItem(
+                                    sample_id=-1,
+                                    group_id=-1,
+                                    input_ids=torch.tensor([1, 2, 3, 4], dtype=torch.long),
+                                    prompt_len=2,
+                                    response_len=2,
+                                    advantage=0.0,
+                                )
+                                dummy_packed = pack_sequences([dummy_item], device=device)
+                                if ref_model is not None:
+                                    with torch.no_grad():
+                                        _ = ref_model.compute_packed_log_probs(dummy_packed, varlen_backend="per_seq")
+                                dummy_lp = actor.compute_packed_log_probs(dummy_packed, varlen_backend="per_seq")
+                                (dummy_lp.float().sum() * 0.0).backward()
+                    _device_sync(device)
+                    fwd_bwd_end_us = _now_mono_us()
 
-                grad_norm = _clip_grad_norm_fsdp2(actor, max_norm=grad_clip, device=device, train_pg=train_pg)
-                optimizer.step()
-                optimizer.zero_grad(set_to_none=True)
-                if override_lr is not None:
-                    for pg_opt, old_lr in zip(optimizer.param_groups, saved_lrs):
-                        pg_opt["lr"] = old_lr
-                _device_sync(device)
+                    grad_clip_start_us = _now_mono_us()
+                    with torch.profiler.record_function("fsdp2_grad_clip"):
+                        grad_norm = _clip_grad_norm_fsdp2(actor, max_norm=grad_clip, device=device, train_pg=train_pg)
+                    _device_sync(device)
+                    grad_clip_end_us = _now_mono_us()
+
+                    opt_start_us = _now_mono_us()
+                    with torch.profiler.record_function("cpu_offload_adamw_step"):
+                        optimizer.step()
+                        optimizer.zero_grad(set_to_none=True)
+                    if override_lr is not None:
+                        for pg_opt, old_lr in zip(optimizer.param_groups, saved_lrs):
+                            pg_opt["lr"] = old_lr
+                    _device_sync(device)
+                    opt_end_us = _now_mono_us()
+
+                t_train1_us = _now_mono_us()
                 train_ms = (time.perf_counter() - t0) * 1e3
                 peak_gb = runtime.peak_memory_gb(device)
                 _device_empty_cache(device)
@@ -1167,20 +1348,36 @@ def _trainer_worker_main(
                 if dist.is_initialized():
                     dist.all_reduce(stat_vec, op=dist.ReduceOp.SUM)
                 active_ranks = max(float(stat_vec[4].item()), 1.0)
+                local_p99_is_ratio = (local_p99_weighted / local_valid_tokens) if local_valid_tokens > 0.0 else 1.0
                 resp_q.put(
                     {
                         "status": "ok",
                         "trainer_rank": trainer_rank,
                         "result": {
+                            "trainer_rank": trainer_rank,
+                            "gpu_id": my_gpu_id,
                             "train_ms": train_ms,
                             "loss": float(stat_vec[0].item()) / active_ranks,
                             "pg_loss": float(stat_vec[1].item()) / active_ranks,
                             "kl_div": float(stat_vec[2].item()) / active_ranks,
                             "clip_frac": float(stat_vec[3].item()) / active_ranks,
                             "grad_norm": grad_norm,
+                            "local_max_is_ratio": local_max_is_ratio,
+                            "local_p99_is_ratio": local_p99_is_ratio,
+                            "local_is_capped_tokens": local_is_capped_tokens,
+                            "local_valid_tokens": local_valid_tokens,
                             "l2_imbalance_ratio": bal.l2_imbalance_ratio,
                             "token_imbalance_ratio": bal.token_imbalance_ratio,
                             "peak_mem_gb": peak_gb,
+                            "num_microbatches": len(microbatches),
+                            "t_start_us": t_train0_us,
+                            "t_end_us": t_train1_us,
+                            "fwd_bwd_start_us": fwd_bwd_start_us,
+                            "fwd_bwd_end_us": fwd_bwd_end_us,
+                            "grad_clip_start_us": grad_clip_start_us,
+                            "grad_clip_end_us": grad_clip_end_us,
+                            "opt_start_us": opt_start_us,
+                            "opt_end_us": opt_end_us,
                         },
                     }
                 )
@@ -1398,6 +1595,26 @@ class DisaggDualEngineCluster:
             self.shutdown()
             raise
 
+    def start_trainer_profiler(self, record_shapes: bool = True) -> dict[str, Any]:
+        """在 Trainer Rank 0 启动 Kineto Profiler（CPU + MUSA/CUDA）并返回主机单调时钟对齐锚点。"""
+        for cq in self._trainer_cmds:
+            cq.put({"cmd": "start_profiler", "record_shapes": record_shapes})
+        res = [
+            self._checked_get(rq, f"trainer_start_profiler_{i}", timeout=300.0)["result"]
+            for i, rq in enumerate(self._trainer_resps)
+        ]
+        return res[0]
+
+    def stop_trainer_profiler(self, raw_trace_path: str) -> dict[str, Any]:
+        """停止 Trainer Rank 0 Kineto Profiler 并导出原生 Chrome Trace JSON。"""
+        for cq in self._trainer_cmds:
+            cq.put({"cmd": "stop_profiler", "raw_trace_path": raw_trace_path})
+        res = [
+            self._checked_get(rq, f"trainer_stop_profiler_{i}", timeout=600.0)["result"]
+            for i, rq in enumerate(self._trainer_resps)
+        ]
+        return res[0]
+
     def get_actor_digest(self, sample_names: list[str] | None = None, full_digest: bool = True) -> dict[str, Any]:
         for cq in self._trainer_cmds:
             cq.put({"cmd": "actor_digest", "sample_names": sample_names, "full_digest": full_digest})
@@ -1419,10 +1636,13 @@ class DisaggDualEngineCluster:
         t0 = time.perf_counter()
         if mode == "bucketed":
             # 先从 Trainer Rank 0 获取精确桶计划，再并发下发至全部 P 个 vLLM Worker 与 T 个 Trainer！
+            t_plan0_us = _now_mono_us()
             self._trainer_cmds[0].put({"cmd": "get_refit_plans", "bucket_mb": bucket_mb})
             plan_msg = self._checked_get(self._trainer_resps[0], "trainer_get_plans")
+            t_plan1_us = _now_mono_us()
             bucket_jobs = plan_msg["bucket_jobs"]
 
+            t_exec0_us = _now_mono_us()
             if self.config.backend == "mock":
                 for cq in self._trainer_cmds:
                     cq.put({"cmd": "refit_bucketed", "bucket_mb": bucket_mb})
@@ -1438,6 +1658,7 @@ class DisaggDualEngineCluster:
                     cq.put({"cmd": "refit_bucketed", "bucket_mb": bucket_mb})
                 t_res = [self._checked_get(rq, f"trainer_refit_{i}")["result"] for i, rq in enumerate(self._trainer_resps)]
                 r_res = [self._checked_get(rq, f"rollout_refit_{i}")["result"] for i, rq in enumerate(self._rollout_resps)]
+            t_exec1_us = _now_mono_us()
 
             wall_ms = (time.perf_counter() - t0) * 1e3
             total_bytes = int(t_res[0]["total_bytes"])
@@ -1454,6 +1675,37 @@ class DisaggDualEngineCluster:
                 "total_refit_ms": round(wall_ms, 3),
                 "effective_bw_gbps": round(total_gb / max(wall_ms / 1e3, 1e-9), 3),
                 "peak_staging_mb": round(float(t_res[0]["peak_staging_mb"]), 2),
+                "timeline_spans": {
+                    "plan_start_us": t_plan0_us,
+                    "plan_end_us": t_plan1_us,
+                    "exec_start_us": t_exec0_us,
+                    "exec_end_us": t_exec1_us,
+                    "trainer_spans": [
+                        {
+                            "trainer_rank": int(r.get("trainer_rank", idx)),
+                            "gpu_id": int(r.get("gpu_id", self.config.train_gpu_ids[idx])),
+                            "t_start_us": float(r.get("t_start_us", t_exec0_us)),
+                            "t_end_us": float(r.get("t_end_us", t_exec1_us)),
+                            "pack_ms": float(r.get("pack_ms", 0.0)),
+                            "comm_ms": float(r.get("comm_ms", 0.0)),
+                        }
+                        for idx, r in enumerate(t_res)
+                    ],
+                    "bucket_spans": list(t_res[0].get("bucket_spans") or []),
+                    "rollout_spans": [
+                        {
+                            "worker_idx": int(r.get("worker_idx", idx)),
+                            "gpu_id": int(r.get("gpu_id", self.config.rollout_gpu_ids[idx])),
+                            "t_start_us": float(r.get("t_start_us", t_exec0_us)),
+                            "t_end_us": float(r.get("t_end_us", t_exec1_us)),
+                            "comm_ms": float(r.get("comm_ms", 0.0)),
+                            "load_ms": float(r.get("load_ms", 0.0)),
+                            "num_buckets": int(r.get("num_buckets", len(bucket_jobs))),
+                            "total_bytes": int(r.get("total_bytes", total_bytes)),
+                        }
+                        for idx, r in enumerate(r_res)
+                    ],
+                },
             }
 
         if mode == "per_tensor":
@@ -1613,9 +1865,22 @@ class DisaggDualEngineCluster:
 
         merged: list[dict[str, Any] | None] = [None] * n_total
         worker_ms: list[float] = []
+        worker_spans: list[dict[str, Any]] = []
         for p_idx in active_workers:
             res = self._checked_get(self._rollout_resps[p_idx], f"rollout_gen_{p_idx}", timeout=600.0)
             worker_ms.append(float(res["wall_ms"]))
+            worker_spans.append(
+                {
+                    "worker_idx": int(res.get("worker_idx", p_idx)),
+                    "gpu_id": int(res.get("gpu_id", self.config.rollout_gpu_ids[p_idx])),
+                    "t_start_us": float(res.get("t_start_us", 0.0)),
+                    "t_end_us": float(res.get("t_end_us", 0.0)),
+                    "wall_ms": float(res["wall_ms"]),
+                    "num_seqs": int(res.get("num_seqs", len(buckets_idx[p_idx]))),
+                    "gen_tokens": int(res.get("gen_tokens", 0)),
+                    "policy_version": int(policy_version),
+                }
+            )
             for orig_i, out_item in zip(buckets_idx[p_idx], res["outputs"]):
                 merged[orig_i] = out_item
         wall_ms = (time.perf_counter() - t0) * 1e3
@@ -1627,6 +1892,7 @@ class DisaggDualEngineCluster:
             "wall_ms": wall_ms,
             "worker_wall_ms": worker_ms,
             "inter_worker_bubble_ratio": inter_bubble,
+            "worker_spans": worker_spans,
         }
 
     def train_step(
@@ -1637,7 +1903,7 @@ class DisaggDualEngineCluster:
         alpha: float | None = None,
         beta: float | None = None,
         clip_eps: float = 0.2,
-        is_clip_max: float = 2.0,
+        is_clip_max: float | None = 2.0,
         beta_kl: float = 0.01,
         grad_clip: float = 1.0,
         max_tokens_per_pack: int = 6144,
@@ -1657,15 +1923,52 @@ class DisaggDualEngineCluster:
             "max_tokens_per_pack": max_tokens_per_pack,
             "override_lr": override_lr,
         }
+        t_wall0_us = _now_mono_us()
         for cq in self._trainer_cmds:
             cq.put(payload)
         res_list = [
             self._checked_get(rq, f"trainer_step_{i}", timeout=600.0)["result"]
             for i, rq in enumerate(self._trainer_resps)
         ]
+        t_wall1_us = _now_mono_us()
         r0 = dict(res_list[0])
         r0["max_train_ms"] = max(float(r["train_ms"]) for r in res_list)
         r0["max_peak_mem_gb"] = max(float(r["peak_mem_gb"]) for r in res_list)
+
+        # 精确聚合跨卡 Off-Policy IS 比率统计（免额外 MCCL float64 归约）
+        tot_valid_toks = sum(float(r.get("local_valid_tokens", 0.0)) for r in res_list)
+        tot_capped_toks = sum(float(r.get("local_is_capped_tokens", 0.0)) for r in res_list)
+        r0["max_is_ratio"] = max((float(r.get("local_max_is_ratio", 1.0)) for r in res_list), default=1.0)
+        if tot_valid_toks > 0.0:
+            r0["p99_is_ratio"] = (
+                sum(float(r.get("local_p99_is_ratio", 1.0)) * float(r.get("local_valid_tokens", 0.0)) for r in res_list)
+                / tot_valid_toks
+            )
+            r0["is_capped_frac"] = tot_capped_toks / tot_valid_toks
+        else:
+            r0["p99_is_ratio"] = 1.0
+            r0["is_capped_frac"] = 0.0
+
+        r0["t_wall_start_us"] = t_wall0_us
+        r0["t_wall_end_us"] = t_wall1_us
+        r0["trainer_spans"] = [
+            {
+                "trainer_rank": int(r.get("trainer_rank", idx)),
+                "gpu_id": int(r.get("gpu_id", self.config.train_gpu_ids[idx])),
+                "t_start_us": float(r.get("t_start_us", t_wall0_us)),
+                "t_end_us": float(r.get("t_end_us", t_wall1_us)),
+                "fwd_bwd_start_us": float(r.get("fwd_bwd_start_us", t_wall0_us)),
+                "fwd_bwd_end_us": float(r.get("fwd_bwd_end_us", t_wall1_us)),
+                "grad_clip_start_us": float(r.get("grad_clip_start_us", t_wall0_us)),
+                "grad_clip_end_us": float(r.get("grad_clip_end_us", t_wall1_us)),
+                "opt_start_us": float(r.get("opt_start_us", t_wall0_us)),
+                "opt_end_us": float(r.get("opt_end_us", t_wall1_us)),
+                "train_ms": float(r.get("train_ms", 0.0)),
+                "num_microbatches": int(r.get("num_microbatches", 0)),
+                "peak_mem_gb": float(r.get("peak_mem_gb", 0.0)),
+            }
+            for idx, r in enumerate(res_list)
+        ]
         return r0
 
     def shutdown(self) -> None:
@@ -1760,3 +2063,7 @@ class DisaggDualEngineCluster:
 
     def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
         self.shutdown()
+
+
+# 兼容别名（便于上层基准与 Trace 采集脚本统一引用）
+DualEngineGrpoSystem = DisaggDualEngineCluster

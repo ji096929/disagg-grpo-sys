@@ -1,29 +1,29 @@
-# `disagg-grpo-sys` RL Infra 简历写法、15 道高频深挖题与 3 天速成吸收手册
+# `disagg-grpo-sys` RL Infra 简历写法、17 道高频深挖题与 3 天速成吸收手册
 
-> 本文档面向一线大厂 **RL Infra / 后训练系统团队**（字节 Seed / veRL、阿里通义 / ROLL、腾讯混元、阶跃星辰、DeepSeek、Moonshot Kimi、MiniMax 等）岗位复盘。**全部数据均严格对应 `results/s4000_8gpu/` 原始 CSV/JSON 文件（含 Phase 3 基线与 Phase 4 活体双引擎全量实测）与 `src/disagg_grpo/` 源码**，经得起面试官逐行核验与边界反例追问。
+> 本文档面向一线大厂 **RL Infra / 后训练系统团队**（字节 Seed / veRL、阿里通义 / ROLL、腾讯混元、阶跃星辰、DeepSeek、Moonshot Kimi、MiniMax 等）岗位复盘。**全部数据均严格对应 `results/s4000_8gpu/` 原始 CSV/JSON 文件（含 Phase 3 基线、Phase 4 活体双引擎与 Phase 5 2048-tok 三臂消融及活体 Perfetto Trace 全量实测）与 `src/disagg_grpo/` 源码**，经得起面试官逐行核验与边界反例追问。
 
 ---
 
 ## 一、可直接复制粘贴的 RL Infra 中文简历写法
 
-### 版本 A：主力项目展开版（投递字节 Seed/veRL、阿里 ROLL、混元/阶跃 RL Infra 强推 — Phase 4 活体双引擎完全体）
+### 版本 A：主力项目展开版（投递字节 Seed/veRL、阿里 ROLL、混元/阶跃 RL Infra 强推 — Phase 4–5 活体双引擎完全体）
 
 **Disagg-GRPO-Sys：双 PCIe 5.0 Switch 8 卡活体双引擎（`vLLM V1 + FSDP2`）训推分离 GRPO 后训练系统**（个人项目，已开源 GitHub）
 *技术栈：vLLM 0.29.1 V1 / PyTorch 2.11 / FSDP2 / MCCL / GRPO / Partial Rollout / Roofline Varlen Packing（8×MTT S4000）*
 
-- **活体 `vLLM V1 + FSDP2` 跨引擎零磁盘 MCCL 权重热同步与内核排障**：实证 MUSA `is_sleep_mode_available() == False` 构成训推分离硬性动机，独立构建 `4P+4T` / `6P+2T` 活体双引擎编排，通过 `StatelessProcessGroup + PyNcclCommunicator + worker_extension_cls` 实现 `Qwen3-8B` `15.26 GiB`（399 张量）分桶流式 MCCL 广播并原位 `load_weights`：较磁盘中转（`29.05–32.46 s`）提速 **`10.0×`（`4P+4T`, `2.91 s`） / `17.3×`（`6P+2T`, `1.88 s`）**，`vLLM load_weights` 压缩 **`4.5×–4.6×`（`447 → 97 ms`）**，峰值暂存封顶 **`256 MiB`（`-98.4%`）**，将融合参数 `qkv_proj`/`gate_up_proj` 无损拆回验证更新前 `4.88e-4` → 更新后 **`PostDiff = 0.0`**；定位并修复 `vLLM` 默认 `block_size=16` 触发 `mp_22` `16%32!=0` 静默回退纯 Python 循环缺陷（设 `block_size=32` 恢复原生 C++ FlashAttn，内核提速 **`18.5×–42×`**），活体 Rollout 吞吐跃升 **`2.07×–2.64×`** 达 **`584–733 tok/s`**（`6P+2T` 异步重叠有效吞吐 **`695.7 tok/s`**）。
-- **40 步官方 `hendrycks_math`（L3–5）GRPO 离策略收敛验证与长尾气泡压缩**：在 `4P+4T` 活体双引擎上完成 40 步官方 `hendrycks_math` Level 3–5 真实强化学习训练（`128 轨迹/步`, `max_tokens=1024`, `lr=1e-6`），以固定 150 题 `MATH-500` 留出集严格验收：`Partial Rollout`（`budget=256` + `max_staleness=2` + `IS clip=2.0`）将 Rollout 长尾气泡由 `38.19%` 压至 **`13.35%`（`-65.0% / 2.86×`）**、40 步净省墙钟 **`406 s`**（Phase-3 同框架 `6P+2T` 更实现气泡 `0.00%`、步时 `-31.0%`），同时留出集总体准确率 **`74.00% → 76.67%`（`+2.67 pp`）**、L3–5 难题 **`63.37% → 66.34%`（`+2.97 pp`）** 全面持平/反超 `bulk_sync`（`74.00% / 62.38%`），全程 `KL` 均值 **`0.00124`** 零发散。
+- **活体 `vLLM V1 + FSDP2` 跨引擎零磁盘 MCCL 权重热同步、内核排障与全链路 Perfetto Trace 取证**：实证 MUSA `is_sleep_mode_available() == False` 构成训推分离硬性动机，独立构建 `4P+4T` / `6P+2T` 活体双引擎编排，通过 `StatelessProcessGroup + PyNcclCommunicator + worker_extension_cls` 实现 `Qwen3-8B` `15.26 GiB`（399 张量）分桶流式 MCCL 广播并原位 `load_weights`：较磁盘中转（`29.05–32.46 s`）提速 **`10.0×`（`4P+4T`, `2.91 s`） / `17.3×`（`6P+2T`, `1.88 s`）**，`vLLM load_weights` 压缩 **`4.5×–4.6×`（`447 → 97 ms`）**，峰值暂存封顶 **`256 MiB`（`-98.4%`）**，将融合参数 `qkv_proj`/`gate_up_proj` 无损拆回验证更新前 `4.88e-4` → 更新后 **`PostDiff = 0.0`**；定位并修复 `vLLM` 默认 `block_size=16` 触发 `mp_22` `16%32!=0` 静默回退纯 Python 循环缺陷（设 `block_size=32` 恢复原生 C++ FlashAttn，内核提速 **`18.5×–42×`**），活体 Rollout 吞吐跃升 **`2.07×–2.64×`** 达 **`584–733 tok/s`**；并以亚毫秒单调时钟锚点采集活体双引擎 Perfetto Trace（`grpo_vllm_fsdp_4p4t.trace.json.gz`, `493,029` 事件 / `38,610` 真实 MUSA 核函数 / `10` 条跨引擎进程轨），实证实测并发步时 **`49.95 s`** vs 串行等效 `81.64 s`（**`1.634×` 重叠加速**）。
+- **`1024/2048`-tok 官方 `hendrycks_math`（L3–5）GRPO 离策略收敛验证与三臂因果消融**：在 `4P+4T` 活体双引擎上完成 40 步 `1024`-tok 与 20 步 `2048`-tok 三臂（`bulk_sync` / `partial_clipped_s2` / `partial_unclipped_s4`）真实强化学习实训，以固定 150 题 `MATH-500` 留出集严格验收：在 Rollout 主导（占比 `61.88%`）的 **`2048`-tok 长思维链**场景下，`partial_clipped_s2` 将长尾气泡由 `58.82%` 压至 **`14.09%`（`4.17×`）**、步均 Rollout 加速 **`1.461×`**（`134.6 → 92.1 s`）、端到端总墙钟直降 **`-18.3%`**（`4,666 → 3,814 s`，净省 `852 s`），同时留出集总体 **`76.00% → 79.33%`（`+3.33 pp`）**、L3–5 **`65.35% → 70.30%`（`+4.95 pp`）** 与 `bulk_sync` 严格持平（40 步 `1024`-tok 亦实现 `2.86×` 气泡压缩、`+2.67/+2.97 pp` 反超与 `KL=0.00124`），并诚实划清保守学习率（`lr=2e-6`）下 `max_IS ≤ 1.79 < 2.0` 的离策略稳定性边界与 IS 护栏价值。
 - **1K–8K Roofline 混合代价变长打包 vs `veRL` 默认 & FSDP2 显存/通信排障**：跨 `1K / 2K / 4K / 8K` 实测证伪纯二次项 `lpt_l2`（4K/8K 因 Token 失衡 `1.28×–1.36×` 反较 `veRL` 默认劣化 `-10.7% / -10.2%`），设计 Roofline 标定混合代价 **`hybrid_cost`（$\alpha \sum L + \beta \sum L^2$，$L^*=41.9\text{K}$）** 在全区间稳居 **`16.7–17.0k tok/s`**（相对 `veRL` 默认 **`+7.7%–+16.4%`**、相对 `padded` **`2.24×–2.59×`**，FP32 梯度误差 `8.20e-8`）；另实现 `_CPUOffloadAdamW` 释放每卡 **`16.38 GiB`** 兼保 FP32 主权重防 `lr=1e-6` BF16 ULP 下溢、`512-tok/65536-vocab` `lm_head` 分块 AC 防 `muBLAS` 溢出、不对称 microbatch FSDP2 虚拟零梯度对齐防死锁及 `fully_shard(embed_tokens)` 砍半 2 卡根单元缓冲（`4.64 → 2.32 GiB`）。
 
 ### 版本 B：精简 2 点版（与 `topo-moe-ep` 并列写入简历）
 
 **Disagg-GRPO-Sys：面向 8 卡双 Switch 的活体双引擎（`vLLM V1 + FSDP2`）训推分离 GRPO 系统**（GitHub 开源）
-- **活体双引擎 MCCL 权重热同步、`block_size=32` 排障与 40 步官方 `MATH` 收敛**：基于 `StatelessProcessGroup + PyNcclCommunicator` 实现 `Qwen3-8B`（`15.26 GiB`）跨引擎零磁盘热更，较磁盘提速 **`10.0×–17.3×`**（`2.91 / 1.88 s`，`load_weights` 降 `4.6×` 至 `97 ms`，暂存封顶 **`256 MiB`**，`qkv/gate_up` 拆回全参 `PostDiff=0.0`）；定位 `block_size=16→32` 绕过 `mp_22` Python 回退解锁原生 C++ FlashAttn（`18.5×–42×`），活体 Rollout 达 **`584–733 tok/s`（`2.07×–2.64×`）**；40 步官方 `hendrycks_math` L3–5 实训中 `Partial Rollout` 压降长尾气泡 **`2.86×`（`38.2%→13.4%`）**、省墙钟 `406 s`，固定 150 题 `MATH-500` 留出集达 **`76.67%`（`+2.67 pp`，L3–5 `+2.97 pp`）**、`KL=0.00124` 零退化。
-- **1K–8K Roofline 混合打包与 FSDP2 显存/通信防线**：实证纯 `lpt_l2` 在 4K/8K 较 `veRL` 默认劣化 `-10.7%/-10.2%`，设计 `hybrid_cost` 跨 `1K–8K` 全胜 `veRL` 默认 **`+7.7%–+16.4%`**（`2.24×–2.59×` vs `padded`）；叠加 `_CPUOffloadAdamW` 省每卡 **`16.38 GiB`** 兼防 `lr=1e-6` BF16 ULP 下溢、`512-tok` `lm_head` 分块 AC、不对称 microbatch FSDP2 集合对齐及 2 卡 `embed_tokens` 独立分片缓冲砍半（`4.64→2.32 GiB`），沉淀 281.75 MiB 8 卡 Perfetto Trace。
+- **活体双引擎 MCCL 权重热同步、2048-tok 气泡压缩与 Perfetto 并发取证**：基于 `StatelessProcessGroup + PyNcclCommunicator` 实现 `Qwen3-8B`（`15.26 GiB`）跨引擎零磁盘热更，较磁盘提速 **`10.0×–17.3×`**（`2.91 / 1.88 s`，`load_weights` 降 `4.6×` 至 `97 ms`，暂存封顶 **`256 MiB`**，`qkv/gate_up` 拆回全参 `PostDiff=0.0`）；修复 `block_size=16→32` 静默回退解锁原生 C++ FlashAttn（`18.5×–42×`），活体 Rollout 达 **`584–733 tok/s`**；在 `2048`-tok 长 CoT 官方 `hendrycks_math` 三臂消融中 `Partial Rollout` 压缩长尾气泡 **`4.17×`**（`58.8%→14.1%`）、步均 Rollout **`1.46×`**、总墙钟 **`-18.3%`**（留出 `MATH-500` **`+3.33 / +4.95 pp`** 零退化；40 步 `1024`-tok 达 `+2.67/+2.97 pp`、`KL=0.00124`），并采获活体双引擎 Perfetto Trace（`493,029` 事件 / `38,610` MUSA 核函数，实测并发重叠 **`1.634×`**，`49.95 vs 81.64 s`）。
+- **1K–8K Roofline 混合打包与 FSDP2 显存/通信防线**：实证纯 `lpt_l2` 在 4K/8K 较 `veRL` 默认劣化 `-10.7%/-10.2%`，设计 `hybrid_cost` 跨 `1K–8K` 全胜 `veRL` 默认 **`+7.7%–+16.4%`**（`2.24×–2.59×` vs `padded`）；叠加 `_CPUOffloadAdamW` 省每卡 **`16.38 GiB`** 兼防 `lr=1e-6` BF16 ULP 下溢、`512-tok` `lm_head` 分块 AC、不对称 microbatch FSDP2 集合对齐及 2 卡 `embed_tokens` 独立分片缓冲砍半（`4.64→2.32 GiB`），共沉淀 **7 张图与 2 份 GRPO Perfetto Trace**。
 
 ---
 
-## 二、15 道一线大厂 RL Infra 高频深挖题与满分作答要点
+## 二、17 道一线大厂 RL Infra 高频深挖题与满分作答要点
 
 ### 第 1 题：在 8 卡集群做 GRPO 后训练，为什么 `colocated`、`disagg_4p4t`、`disagg_6p2t` 之间差距这么大？最优训推配比怎么定量估算？
 - **考察点**：是否掌握 RLHF/GRPO 系统建模核心——Critical Path 由 $\max(T_{\text{rollout}}, T_{\text{train}})$ 决定，而非盲目把卡对半分。
@@ -168,10 +168,28 @@
 
 ---
 
+### 第 16 题：为什么在 `05b` 把生成长度翻倍到 `2048` token 后，`Partial Rollout` 的端到端墙钟提速从 `1024`-tok 的 `-4.4%` 跃升至 `-18.3%`？而且为什么放开 IS 上限的 `partial_unclipped_s4` 没有训练崩溃，你们怎么诚实解读这个离策略边界？
+- **考察点**：长 CoT 瓶颈转移的系统洞察 + RL 算法稳定性实验的科学诚实度（绝不硬编“不加裁剪必崩盘”的假故事）。
+- **精准数据与作答**（证据见 `results/s4000_8gpu/05b_grpo_2048_ablation_*.{csv,json}` & `fig7`）：
+  1. **瓶颈从均衡转向 Rollout 绝对主导**：在 Phase 4 `1024`-tok 时，4P Rollout（`109.3 s`）与 4T Train（`109.8 s`）几乎打平，Rollout 缩短的部分被 `max(Rollout, Train)` 的训练侧天花板挡住，40 步仅省 `-4.4%`（`406 s`）；进入 **`2048`-tok 长思维链**后，长尾轨迹剧增，**`bulk_sync` 的 Rollout 气泡暴涨至 `58.82%`**、步均 Rollout 飙至 **`134.56 s`**（占关键路径 `61.88%`，远超 Train `76.60 s`）。此时 **`partial_clipped_s2`** 将气泡压缩 **`4.17×`**（至 `14.09%`）、步均 Rollout 加速 **`1.461×`**（至 `92.13 s`），直接切在关键路径上，20 步端到端总墙钟由 `4,666.2 s` 压至 **`3,813.9 s`（`-18.3%`，净省 `852.3 s`）**，留出 `MATH-500` 增益与 `bulk_sync` 严格持平（总体 `+3.33 pp`、L3–5 `+4.95 pp`）。
+  2. **诚实解读 `partial_unclipped_s4` 未崩溃的机理**：在保守 RLVR 超参（`lr=2e-6`, `β_KL=0.01`, `20 步`）下，策略每步偏移幅度温和——三臂实测 `mean_p99_is_ratio` 仅 **`1.074–1.078`**，全局极端 **`global_max_is_ratio` 最高仅 `1.788 < 2.0`**（`is_capped_frac = 0.0`），因此未设 IS 上限的 `partial_unclipped_s4` 不会直接崩盘发散；但对比可清晰看到两项尾部风险信号：① 峰值梯度范数从 `bulk_sync` 的 `0.4248` 攀升至 `clipped_s2` 的 `0.6921` 再升至 **`unclipped_s4` 的 `0.7164`**；② 留出集 `MATH-500` 在 Step 10→20 出现轻微回撤（`82.00% → 80.00%`，L1–2 `100.0% → 95.92%`）。这客观证明：**保守学习率 + KL 约束下 RLVR 对轻度滞后具备容忍度，而 `IS` 上限裁剪的定位是针对激进学习率或长程偏移的尾部风控护栏**。
+  3. **如实披露 `max_staleness=3` 细节**：原始步骤 CSV 中 `partial_clipped_s2` 在 Step 8 出现单次 `max_staleness = 3`（高于软配额 `2`，因一条在途序列跨步界恰好完成最后一段续写并凑齐完整组进入结算；20 步均滞后 `0.950`），说明生产调度器需区分“入队前硬拦截”与“在途完成软容忍”两种语义。
+
+---
+
+### 第 17 题：对着 Phase 5 新采回的活体双引擎 Perfetto Trace（`grpo_vllm_fsdp_4p4t.trace.json.gz`），如何向面试官演示跨进程时钟对齐与 `1.634×` 并发重叠实证？
+- **考察点**：跨独立多进程分布式 Profiling 工程深度（不同进程/引擎的 Kineto 时间戳与主机墙钟如何精确统一到同一微秒时间轴）。
+- **精准数据与作答**（源码见 `benchmarks/04b_capture_dual_engine_trace.py`，证据见 `results/s4000_8gpu/grpo_vllm_fsdp_4p4t_trace_summary.json` & `fig7`）：
+  1. **为什么跨独立进程 Trace 难做**：在活体双引擎架构中，4 个 `vLLM V1 EngineCore` 子进程、4 个 `FSDP2` Trainer 进程与 Orchestrator 各自独立运行；PyTorch Kineto Profiler（`CPU + PrivateUse1`）仅能直接采集单进程内算子与 GPU 核函数，若简单用各进程 wall-clock 拼接会产生毫秒甚至秒级漂移。
+  2. **亚毫秒 `__disagg_grpo_clock_anchor__` 对齐方案**：在 Step 1 打开 Trainer Rank 0 Kineto 录制瞬间，立即在 `record_function("__disagg_grpo_clock_anchor__")` 内记录同一时刻的 Linux 全局单调时钟 `anchor_mono_us = time.monotonic_ns() / 1e3`；录制结束后，解析 Kineto JSON 中锚点事件的 `ts` 得到精确偏移 `clock_offset_us = anchor_kineto_ts - anchor_mono_us`（`clock_align_source = "clock_anchor"`），将全部跨进程采集的 `vLLM` Rollout、FSDP2 训练子阶段与 `256 MiB` 分桶 `MCCL` Refit 区间以亚毫秒精度叠加至同一时间坐标系，合成 **`493,029` 条事件**（`492,756` Kineto + `273` 叠加事件，含 **`38,610` 条真实 MUSA GPU 核函数**与 **10 条自定义进程轨**），且通过 gzip 可读校验后再走 MUSA 安全快速退出规避 Kineto 析构挂起。
+  3. **在 `ui.perfetto.dev` 上 30 秒讲透的三个看点**：① 顶部 **`DualEngine_Orchestrator` + `vLLM_Rollout_GPU0..3` + `FSDP2_Trainer_GPU4..7`** 直观显示 `31.78 s` 推理与 `46.93 s` 训练完全并行重叠；② 步末 **`MCCL_Weight_Refit`** 轨清晰拆解 `FSDP2_Bucket_Pack` → `PyNccl_Broadcast_256MB` → `vLLM_Workers_RecvLoad`（总计 `2.93 s`，有效带宽 `5.198 GB/s`），整步实测仅 **`49.95 s`** vs 串行等效 **`81.64 s`（`1.634×` 重叠加速，隐藏 `31.69 s`）**；③ 向下展开 Trainer Rank 0 的 MUSA GPU Stream 可逐微秒放大核验 `38,610` 条真实 GPU `kernel` 执行流。
+
+---
+
 ## 三、3 天速成内化吸收打卡表（脱离 8 卡机即可独立完成）
 
 | 天数 | 吸收主题 | 核心动作与验收标准 |
 | :---: | :--- | :--- |
 | **Day 1** | 活体双引擎架构 + 跨引擎 MCCL 权重热同步 + `1K–8K` 变长打包 | 精读 `README.md` 与 `fig1`/`fig4`/`fig5`，通读 `vllm_refit_worker.py`、`dual_engine.py` 和 `varlen_packer.py`；能 2 分钟白板讲清 `StatelessProcessGroup + PyNcclCommunicator` 热更与 `qkv/gate_up` 拆回验 `0.0`、解释 `block_size=16→32` 静默回退，以及为什么 `lpt_l2` 在 4K/8K 劣化 `-10.7%/-10.2%` 而 Roofline `hybrid_cost` 全胜 |
-| **Day 2** | 40 步官方 `MATH` 收敛 + Partial Rollout + `_CPUOffloadAdamW` & FSDP2 排障 | 精读 `fig2`/`fig3`/`fig6`、`rollout_scheduler.py` 与 `dual_engine.py`；能用实测数字完整复述 `40 步 hendrycks_math → 固定 150 题 MATH-500 (+2.67/+2.97 pp, 气泡降 2.86×, KL=0.00124)`、BF16 ULP 下溢与 `_CPUOffloadAdamW` 省 `16.38 GiB`、不对称 microbatch 对齐与 2 卡 `4.64 → 2.32 GiB` 根单元修复 |
-| **Day 3** | Perfetto Trace 实战 + 15 题全真模拟 | 用 `ui.perfetto.dev` 打开 `grpo_4p4t_partial.trace.json.gz` 截取 2 张关键时间轴截图（训推并行重叠 + 分桶广播窗口），不看稿逐题演练本文全部 **15 道**深挖题并串联 `topo-moe-ep` 形成完整多卡训练+推理+RL 后训练三位一体作品集 |
+| **Day 2** | `1024/2048`-tok 官方 `MATH` 收敛与三臂消融 + `_CPUOffloadAdamW` & FSDP2 排障 | 精读 `fig2`/`fig3`/`fig6`/`fig7`、`rollout_scheduler.py` 与 `dual_engine.py`；能用实测数字完整复述 `2048`-tok `4.17×` 气泡压缩 / `1.46×` Rollout / `-18.3%` 墙钟及保守学习率下 `max_IS ≤ 1.79` 诚实边界、`40 步 1024-tok (+2.67/+2.97 pp, KL=0.00124)`、BF16 ULP 下溢与 `_CPUOffloadAdamW` 省 `16.38 GiB` 及不对称 microbatch FSDP2 集合对齐 |
+| **Day 3** | **2 份 GRPO Perfetto Trace** 实战 + **17 题**全真模拟 | 用 `ui.perfetto.dev` 打开离线包中的 **`grpo_vllm_fsdp_4p4t.trace.json.gz`**（活体双引擎 10 轨 + 38.6k MUSA 核函数，`1.634×` 重叠）与 `grpo_4p4t_partial.trace.json.gz` 截取关键时间轴截图，不看稿逐题演练本文全部 **17 道**深挖题与 **7 张高清图**，并串联 `topo-moe-ep`（共 13 份全套 Trace）形成完整多卡训练+推理+RL 后训练三位一体作品集 |

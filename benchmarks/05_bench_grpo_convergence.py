@@ -60,6 +60,56 @@ TOPOLOGY_PRESETS: dict[str, tuple[tuple[int, ...], tuple[int, ...]]] = {
     "disagg_6p2t": ((0, 1, 2, 3, 4, 5), (6, 7)),
 }
 
+# 命名消融实验臂预设：支持长思维链（2048）下 Off-Policy 陈旧度与 IS 截断因果消融
+ABLATION_ARM_PRESETS: dict[str, dict[str, Any]] = {
+    "bulk_sync": {
+        "scheduler": "bulk_sync",
+        "max_staleness": 0,
+        "is_clip_max": 2.0,
+    },
+    "partial_clipped_s2": {
+        "scheduler": "partial_rollout",
+        "max_staleness": 2,
+        "is_clip_max": 2.0,
+    },
+    "partial_unclipped_s4": {
+        "scheduler": "partial_rollout",
+        "max_staleness": 4,
+        "is_clip_max": 0.0,
+    },
+    "partial_unclipped_s2": {
+        "scheduler": "partial_rollout",
+        "max_staleness": 2,
+        "is_clip_max": 0.0,
+    },
+    "partial_clipped_s4": {
+        "scheduler": "partial_rollout",
+        "max_staleness": 4,
+        "is_clip_max": 2.0,
+    },
+}
+
+
+def resolve_auto_max_model_len(
+    requested_max_model_len: int,
+    max_prompt_len: int,
+    max_tokens: int,
+    eval_max_tokens: int,
+    partial_budget: int,
+    *,
+    is_cpu_smoke: bool = False,
+) -> int:
+    """自动确保 vLLM `max_model_len >= prompt_max + max_tokens + partial_budget`（`max_tokens>=2048` 时至少 `4096`）。"""
+    if is_cpu_smoke:
+        return int(requested_max_model_len)
+    required_gen = max(int(max_tokens), int(eval_max_tokens))
+    safety_tail = max(int(partial_budget), 64)
+    min_needed = int(max_prompt_len) + required_gen + safety_tail
+    if required_gen >= 2048:
+        min_needed = max(min_needed, 4096)
+    aligned_min = ((min_needed + 255) // 256) * 256
+    return max(int(requested_max_model_len), aligned_min)
+
 
 @dataclass
 class _UnifiedProblem:
@@ -298,7 +348,19 @@ def _run_convergence_mode(
     eval_probs: list[_UnifiedProblem],
     verifier: Any,
     tokenizer: Any,
+    *,
+    arm_name: str | None = None,
+    max_staleness_override: int | None = None,
+    is_clip_max_override: float | None = None,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], dict[str, Any]]:
+    display_mode = arm_name or sched_mode
+    arm_max_staleness = (
+        0
+        if sched_mode == "bulk_sync"
+        else int(args.max_staleness if max_staleness_override is None else max_staleness_override)
+    )
+    arm_is_clip_max = float(args.is_clip_max if is_clip_max_override is None else is_clip_max_override)
+
     if args.cpu_smoke:
         rollout_gpus = (0, 1)
         train_gpus = (0,)
@@ -354,9 +416,10 @@ def _run_convergence_mode(
     )
 
     print(
-        f"\n================ [GRPO 收敛 | task={args.task} | mode={sched_mode} | {args.topology}] "
+        f"\n================ [GRPO 收敛 | task={args.task} | arm={display_mode} (sched={sched_mode}) | {args.topology}] "
         f"steps={args.steps}, prompts/step={args.prompts_per_step}, G={args.group_size}, "
-        f"max_tok={args.max_tokens}, max_stale={args.max_staleness} ================",
+        f"max_tok={args.max_tokens}, max_model_len={args.max_model_len}, "
+        f"max_stale={arm_max_staleness}, is_clip_max={arm_is_clip_max} ================",
         flush=True,
     )
 
@@ -376,10 +439,10 @@ def _run_convergence_mode(
             policy_version=0,
             is_mock=args.cpu_smoke,
         )
-        ev0_row = {"step": 0, "task": args.task, "mode": sched_mode, "elapsed_s": round(time.perf_counter() - t_run_start, 2), **ev0}
+        ev0_row = {"step": 0, "task": args.task, "mode": display_mode, "elapsed_s": round(time.perf_counter() - t_run_start, 2), **ev0}
         eval_rows.append(ev0_row)
         print(
-            f"[EVAL step= 0 | {sched_mode:<15}] OverallAcc={ev0['overall_acc']*100:5.1f}% | "
+            f"[EVAL step= 0 | {display_mode:<20}] OverallAcc={ev0['overall_acc']*100:5.1f}% | "
             f"L1-2={ev0['level_1_2_acc']} L3-5={ev0['level_3_5_acc']} | "
             f"Fmt={ev0['format_acc']*100:5.1f}% | MeanLen={ev0['mean_resp_len']} P95={ev0['p95_resp_len']}",
             flush=True,
@@ -513,7 +576,7 @@ def _run_convergence_mode(
 
                         hit_stop = (str(o.get("finish_reason", "")) == "stop") or (len(new_ids) < step_max_tok)
                         hit_len = tr.gen_len >= max_gen_tokens
-                        hit_stale = (policy_ver - tr.start_policy_version) >= args.max_staleness
+                        hit_stale = (policy_ver - tr.start_policy_version) >= arm_max_staleness
                         if hit_stop or hit_len or hit_stale:
                             tr.finished = True
                             tr.finish_reason = "eos" if hit_stop else ("max_len" if hit_len else "stale_truncated")
@@ -583,7 +646,7 @@ def _run_convergence_mode(
                 alpha=alpha,
                 beta=beta,
                 clip_eps=args.clip_eps,
-                is_clip_max=args.is_clip_max,
+                is_clip_max=arm_is_clip_max,
                 beta_kl=args.beta_kl,
                 grad_clip=args.grad_clip,
                 max_tokens_per_pack=args.max_tokens_per_pack,
@@ -603,14 +666,29 @@ def _run_convergence_mode(
             mean_stale = sum(staleness_vals) / max(len(staleness_vals), 1)
             max_stale = max(staleness_vals) if staleness_vals else 0
 
+            train_ms_val = float(train_res["max_train_ms"])
+            refit_ms_val = float(refit_res["total_refit_ms"])
+            serial_step_ms = rollout_ms + train_ms_val + refit_ms_val
+            overlapped_step_ms = max(rollout_ms, train_ms_val) + refit_ms_val
+            rollout_share_pct = 100.0 * rollout_ms / max(serial_step_ms, 1e-9)
+            effective_step_speedup = serial_step_ms / max(overlapped_step_ms, 1e-9)
+            max_is_ratio = float(train_res.get("max_is_ratio", 1.0))
+            p99_is_ratio = float(train_res.get("p99_is_ratio", 1.0))
+            is_capped_frac = float(train_res.get("is_capped_frac", 0.0))
+
             row = {
                 "step": step_idx,
                 "task": args.task,
-                "mode": sched_mode,
+                "mode": display_mode,
+                "scheduler": sched_mode,
+                "configured_max_staleness": arm_max_staleness,
+                "configured_is_clip_max": arm_is_clip_max,
                 "elapsed_s": round(time.perf_counter() - t_run_start, 2),
                 "rollout_ms": round(rollout_ms, 2),
-                "train_ms": round(float(train_res["max_train_ms"]), 2),
-                "refit_ms": round(float(refit_res["total_refit_ms"]), 2),
+                "train_ms": round(train_ms_val, 2),
+                "refit_ms": round(refit_ms_val, 2),
+                "rollout_share_pct": round(rollout_share_pct, 2),
+                "effective_step_speedup": round(effective_step_speedup, 4),
                 "bubble_ratio": round(slot_bubble_ratio, 4),
                 "mean_reward": round(mean_rew, 4),
                 "format_acc": round(fmt_acc, 4),
@@ -620,6 +698,9 @@ def _run_convergence_mode(
                 "max_resp_len": max(s_lens),
                 "kl_div": round(float(train_res["kl_div"]), 5),
                 "clip_frac": round(float(train_res["clip_frac"]), 4),
+                "max_is_ratio": round(max_is_ratio, 5),
+                "p99_is_ratio": round(p99_is_ratio, 5),
+                "is_capped_frac": round(is_capped_frac, 5),
                 "max_staleness": max_stale,
                 "mean_staleness": round(mean_stale, 3),
                 "grad_norm": round(float(train_res["grad_norm"]), 4),
@@ -627,12 +708,15 @@ def _run_convergence_mode(
             }
             step_rows.append(row)
             print(
-                f"[STEP {step_idx:2d}/{args.steps} | {sched_mode:<15}] "
-                f"Roll={row['rollout_ms']:7.1f}ms Train={row['train_ms']:6.1f}ms Refit={row['refit_ms']:5.1f}ms | "
-                f"Bubble={row['bubble_ratio']*100:4.1f}% | Rew={row['mean_reward']:.3f} Acc={row['exact_acc']*100:5.1f}% "
-                f"Fmt={row['format_acc']*100:5.1f}% | Len={row['mean_resp_len']:.0f}(p95={row['p95_resp_len']}) | "
-                f"KL={row['kl_div']:.4f} Clip={row['clip_frac']*100:4.1f}% Stale={row['mean_staleness']:.2f}(max={max_stale}) | "
-                f"GNorm={row['grad_norm']:.2f}",
+                f"[STEP {step_idx:2d}/{args.steps} | {display_mode:<20}] "
+                f"Roll={row['rollout_ms']:7.1f}ms({row['rollout_share_pct']:4.1f}%) "
+                f"Train={row['train_ms']:6.1f}ms Refit={row['refit_ms']:5.1f}ms "
+                f"OvSpd={row['effective_step_speedup']:.2f}x | "
+                f"Bubble={row['bubble_ratio']*100:4.1f}% | Rew={row['mean_reward']:.3f} Acc={row['exact_acc']*100:5.1f}% | "
+                f"Len={row['mean_resp_len']:.0f}(p95={row['p95_resp_len']}) | "
+                f"KL={row['kl_div']:.4f} Clip={row['clip_frac']*100:4.1f}% "
+                f"ISmax={row['max_is_ratio']:.2f}(p99={row['p99_is_ratio']:.2f},cap={row['is_capped_frac']*100:4.1f}%) "
+                f"Stale={row['mean_staleness']:.2f}(max={max_stale}) | GNorm={row['grad_norm']:.2f}",
                 flush=True,
             )
 
@@ -650,20 +734,23 @@ def _run_convergence_mode(
                 ev_row = {
                     "step": step_idx,
                     "task": args.task,
-                    "mode": sched_mode,
+                    "mode": display_mode,
                     "elapsed_s": round(time.perf_counter() - t_run_start, 2),
                     **ev,
                 }
                 eval_rows.append(ev_row)
                 print(
-                    f"[EVAL step={step_idx:2d} | {sched_mode:<15}] OverallAcc={ev['overall_acc']*100:5.1f}% | "
+                    f"[EVAL step={step_idx:2d} | {display_mode:<20}] OverallAcc={ev['overall_acc']*100:5.1f}% | "
                     f"L1-2={ev['level_1_2_acc']} L3-5={ev['level_3_5_acc']} | "
                     f"Fmt={ev['format_acc']*100:5.1f}% | MeanLen={ev['mean_resp_len']} P95={ev['p95_resp_len']}",
                     flush=True,
                 )
 
     summary = {
-        "mode": sched_mode,
+        "mode": display_mode,
+        "scheduler": sched_mode,
+        "configured_max_staleness": arm_max_staleness,
+        "configured_is_clip_max": arm_is_clip_max,
         "task": args.task,
         "topology": args.topology,
         "steps": len(step_rows),
@@ -671,10 +758,21 @@ def _run_convergence_mode(
         "mean_rollout_ms": round(sum(r["rollout_ms"] for r in step_rows) / max(len(step_rows), 1), 2),
         "mean_train_ms": round(sum(r["train_ms"] for r in step_rows) / max(len(step_rows), 1), 2),
         "mean_refit_ms": round(sum(r["refit_ms"] for r in step_rows) / max(len(step_rows), 1), 2),
+        "mean_rollout_share_pct": round(sum(r["rollout_share_pct"] for r in step_rows) / max(len(step_rows), 1), 2),
+        "mean_effective_step_speedup": round(
+            sum(r["effective_step_speedup"] for r in step_rows) / max(len(step_rows), 1), 4
+        ),
         "mean_bubble_ratio": round(sum(r["bubble_ratio"] for r in step_rows) / max(len(step_rows), 1), 4),
         "mean_kl_div": round(sum(r["kl_div"] for r in step_rows) / max(len(step_rows), 1), 5),
         "mean_clip_frac": round(sum(r["clip_frac"] for r in step_rows) / max(len(step_rows), 1), 4),
+        "mean_max_is_ratio": round(sum(r["max_is_ratio"] for r in step_rows) / max(len(step_rows), 1), 5),
+        "global_max_is_ratio": round(max((r["max_is_ratio"] for r in step_rows), default=1.0), 5),
+        "mean_p99_is_ratio": round(sum(r["p99_is_ratio"] for r in step_rows) / max(len(step_rows), 1), 5),
+        "mean_is_capped_frac": round(sum(r["is_capped_frac"] for r in step_rows) / max(len(step_rows), 1), 5),
+        "mean_grad_norm": round(sum(r["grad_norm"] for r in step_rows) / max(len(step_rows), 1), 4),
+        "max_grad_norm": round(max((r["grad_norm"] for r in step_rows), default=0.0), 4),
         "max_staleness_observed": max((r["max_staleness"] for r in step_rows), default=0),
+        "mean_staleness_observed": round(sum(r["mean_staleness"] for r in step_rows) / max(len(step_rows), 1), 3),
         "step0_eval_acc": eval_rows[0]["overall_acc"] if eval_rows else 0.0,
         "final_eval_acc": eval_rows[-1]["overall_acc"] if eval_rows else 0.0,
         "eval_acc_delta": round((eval_rows[-1]["overall_acc"] - eval_rows[0]["overall_acc"]), 4) if len(eval_rows) >= 2 else 0.0,
@@ -689,6 +787,13 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="40 步真实竞赛数学 MATH GRPO 收敛闭环（Bulk-Sync vs Partial Rollout + IS Clip）")
     parser.add_argument("--task", choices=["math", "countdown"], default="math", help="默认主任务为真实竞赛数学 MATH")
     parser.add_argument("--modes", nargs="+", default=["bulk_sync", "partial_rollout"], choices=["bulk_sync", "partial_rollout"])
+    parser.add_argument(
+        "--ablation-arms",
+        nargs="+",
+        default=None,
+        choices=list(ABLATION_ARM_PRESETS.keys()),
+        help="命名因果消融实验臂（如 bulk_sync partial_clipped_s2 partial_unclipped_s4）；设置后优先于 --modes",
+    )
     parser.add_argument("--topology", choices=list(TOPOLOGY_PRESETS.keys()), default="disagg_4p4t")
     parser.add_argument("--rollout-backend", choices=["vllm", "mock"], default="vllm")
     parser.add_argument("--pack-strategy", choices=["hybrid_cost", "lpt_l2", "greedy_tokens"], default="hybrid_cost")
@@ -705,13 +810,13 @@ def main() -> None:
     parser.add_argument("--prompts-per-step", type=int, default=16)
     parser.add_argument("--group-size", type=int, default=8)
     parser.add_argument("--max-tokens", type=int, default=1024)
-    parser.add_argument("--eval-max-tokens", type=int, default=1024)
+    parser.add_argument("--eval-max-tokens", type=int, default=None, help="留出集评测最大生成长度（默认与 --max-tokens 一致）")
     parser.add_argument("--partial-budget", type=int, default=256)
     parser.add_argument("--max-staleness", type=int, default=2)
     parser.add_argument("--temperature", type=float, default=0.7)
     parser.add_argument("--top-p", type=float, default=0.95)
     parser.add_argument("--clip-eps", type=float, default=0.2)
-    parser.add_argument("--is-clip-max", type=float, default=2.0)
+    parser.add_argument("--is-clip-max", type=float, default=2.0, help="Off-Policy IS 上界截断（<=0 表示关闭额外 IS 上界）")
     parser.add_argument("--beta-kl", type=float, default=0.01)
     parser.add_argument("--lr", type=float, default=1e-6)
     parser.add_argument("--grad-clip", type=float, default=1.0)
@@ -725,7 +830,11 @@ def main() -> None:
     parser.add_argument("--seed", type=int, default=2026)
     parser.add_argument("--cpu-smoke", action="store_true", help="本地 CPU 快速端到端冒烟验证")
     parser.add_argument("--out-dir", default="results/s4000_8gpu")
+    parser.add_argument("--out-prefix", default="05_grpo_convergence", help="输出文件名前缀（默认 05_grpo_convergence）")
     args = parser.parse_args()
+
+    if args.eval_max_tokens is None:
+        args.eval_max_tokens = args.max_tokens
 
     if args.cpu_smoke:
         args.rollout_backend = "mock"
@@ -752,22 +861,66 @@ def main() -> None:
 
     vocab_size = 512 if args.cpu_smoke else 151936
     train_probs, eval_probs, verifier, split_meta = _load_task_datasets(args, tokenizer, vocab_size)
-    print(f"[数据集就绪] task={args.task} | split={split_meta}", flush=True)
+    max_prompt_len = max((len(p.prompt_token_ids) for p in (train_probs + eval_probs)), default=256)
+    adjusted_model_len = resolve_auto_max_model_len(
+        args.max_model_len,
+        max_prompt_len,
+        args.max_tokens,
+        args.eval_max_tokens,
+        args.partial_budget,
+        is_cpu_smoke=args.cpu_smoke,
+    )
+    if adjusted_model_len != args.max_model_len:
+        print(
+            f"[自动上下文扩容] max_prompt_len={max_prompt_len}, max_tokens={args.max_tokens}, "
+            f"eval_max_tokens={args.eval_max_tokens}, partial_budget={args.partial_budget} -> "
+            f"max_model_len: {args.max_model_len} -> {adjusted_model_len}",
+            flush=True,
+        )
+        args.max_model_len = adjusted_model_len
+    print(f"[数据集就绪] task={args.task} | max_prompt_len={max_prompt_len} | max_model_len={args.max_model_len} | split={split_meta}", flush=True)
+
+    # 构造待运行实验臂列表（支持 --ablation-arms 命名预设，同时 100% 兼容原有 --modes）
+    arm_specs: list[dict[str, Any]] = []
+    if args.ablation_arms:
+        for arm_key in args.ablation_arms:
+            preset = ABLATION_ARM_PRESETS[arm_key]
+            arm_specs.append(
+                {
+                    "arm_name": arm_key,
+                    "scheduler": str(preset["scheduler"]),
+                    "max_staleness": int(preset["max_staleness"]),
+                    "is_clip_max": float(preset["is_clip_max"]),
+                }
+            )
+    else:
+        for sched_mode in args.modes:
+            arm_specs.append(
+                {
+                    "arm_name": sched_mode,
+                    "scheduler": sched_mode,
+                    "max_staleness": 0 if sched_mode == "bulk_sync" else int(args.max_staleness),
+                    "is_clip_max": float(args.is_clip_max),
+                }
+            )
 
     all_step_rows: list[dict[str, Any]] = []
     all_eval_rows: list[dict[str, Any]] = []
     summaries: list[dict[str, Any]] = []
 
     os.makedirs(args.out_dir, exist_ok=True)
-    steps_csv = os.path.join(args.out_dir, "05_grpo_convergence_steps.csv")
-    eval_csv = os.path.join(args.out_dir, "05_grpo_convergence_eval.csv")
-    summary_json = os.path.join(args.out_dir, "05_grpo_convergence_summary.json")
+    steps_csv = os.path.join(args.out_dir, f"{args.out_prefix}_steps.csv")
+    eval_csv = os.path.join(args.out_dir, f"{args.out_prefix}_eval.csv")
+    summary_json = os.path.join(args.out_dir, f"{args.out_prefix}_summary.json")
 
     step_fields = [
-        "step", "task", "mode", "elapsed_s", "rollout_ms", "train_ms", "refit_ms",
+        "step", "task", "mode", "scheduler", "configured_max_staleness", "configured_is_clip_max",
+        "elapsed_s", "rollout_ms", "train_ms", "refit_ms",
+        "rollout_share_pct", "effective_step_speedup",
         "bubble_ratio", "mean_reward", "format_acc", "exact_acc",
         "mean_resp_len", "p95_resp_len", "max_resp_len",
-        "kl_div", "clip_frac", "max_staleness", "mean_staleness", "grad_norm", "loss",
+        "kl_div", "clip_frac", "max_is_ratio", "p99_is_ratio", "is_capped_frac",
+        "max_staleness", "mean_staleness", "grad_norm", "loss",
     ]
     eval_fields = [
         "step", "task", "mode", "elapsed_s", "num_eval", "eval_wall_ms",
@@ -776,6 +929,16 @@ def main() -> None:
     ]
 
     def _flush_outputs() -> None:
+        # 若存在 bulk_sync 基线臂，补充跨臂 Rollout 与串行步时加速比
+        bulk_ref = next((s for s in summaries if s.get("scheduler") == "bulk_sync"), None)
+        if bulk_ref is not None:
+            base_roll = float(bulk_ref["mean_rollout_ms"])
+            base_step = float(bulk_ref["mean_rollout_ms"]) + float(bulk_ref["mean_train_ms"]) + float(bulk_ref["mean_refit_ms"])
+            for s in summaries:
+                s_step = float(s["mean_rollout_ms"]) + float(s["mean_train_ms"]) + float(s["mean_refit_ms"])
+                s["rollout_speedup_vs_bulk_sync"] = round(base_roll / max(float(s["mean_rollout_ms"]), 1e-9), 4)
+                s["serial_step_speedup_vs_bulk_sync"] = round(base_step / max(s_step, 1e-9), 4)
+
         with open(steps_csv, "w", newline="", encoding="utf-8") as f:
             w = csv.DictWriter(f, fieldnames=step_fields)
             w.writeheader()
@@ -789,7 +952,10 @@ def main() -> None:
         payload = {
             "config": {
                 "task": args.task,
-                "modes": args.modes,
+                "modes": [a["arm_name"] for a in arm_specs],
+                "ablation_arms": args.ablation_arms,
+                "arms": arm_specs,
+                "out_prefix": args.out_prefix,
                 "topology": args.topology,
                 "rollout_backend": args.rollout_backend,
                 "pack_strategy": args.pack_strategy,
@@ -797,6 +963,9 @@ def main() -> None:
                 "prompts_per_step": args.prompts_per_step,
                 "group_size": args.group_size,
                 "max_tokens": args.max_tokens,
+                "eval_max_tokens": args.eval_max_tokens,
+                "max_model_len": args.max_model_len,
+                "max_tokens_per_pack": args.max_tokens_per_pack,
                 "partial_budget": args.partial_budget,
                 "max_staleness": args.max_staleness,
                 "clip_eps": args.clip_eps,
@@ -810,11 +979,19 @@ def main() -> None:
         with open(summary_json, "w", encoding="utf-8") as f:
             json.dump(payload, f, indent=2)
 
-    for idx_m, sched_mode in enumerate(args.modes):
+    for idx_m, arm in enumerate(arm_specs):
         if idx_m > 0 and not args.cpu_smoke:
             time.sleep(8.0)
         s_rows, e_rows, summ = _run_convergence_mode(
-            sched_mode, args, train_probs, eval_probs, verifier, tokenizer
+            arm["scheduler"],
+            args,
+            train_probs,
+            eval_probs,
+            verifier,
+            tokenizer,
+            arm_name=arm["arm_name"],
+            max_staleness_override=arm["max_staleness"],
+            is_clip_max_override=arm["is_clip_max"],
         )
         all_step_rows.extend(s_rows)
         all_eval_rows.extend(e_rows)
@@ -822,7 +999,7 @@ def main() -> None:
         _flush_outputs()
 
     print(
-        f"\n已保存 40 步 GRPO 收敛报告 -> {steps_csv}, {eval_csv}, {summary_json}",
+        f"\n已保存 {args.steps} 步 GRPO 收敛/消融报告 -> {steps_csv}, {eval_csv}, {summary_json}",
         flush=True,
     )
 

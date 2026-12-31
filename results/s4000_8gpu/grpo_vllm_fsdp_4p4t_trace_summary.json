@@ -1,0 +1,51 @@
+{
+  "topology": "disagg_4p4t",
+  "backend": "vllm",
+  "overlap_enabled": true,
+  "rollout_gpus": [
+    0,
+    1,
+    2,
+    3
+  ],
+  "train_gpus": [
+    4,
+    5,
+    6,
+    7
+  ],
+  "rollout_chunks": 2,
+  "rollout_wall_ms": 31777.32,
+  "train_wall_ms": 46929.4,
+  "refit_wall_ms": 2934.99,
+  "refit_effective_bw_gbps": 5.198,
+  "measured_step_wall_ms": 49949.09,
+  "serial_equiv_step_ms": 81641.71,
+  "measured_overlap_speedup": 1.634,
+  "profiler_activities": [
+    "ProfilerActivity.CPU",
+    "ProfilerActivity.PrivateUse1"
+  ],
+  "trace_summary": {
+    "out_trace_gz_path": "/root/autodl-tmp/phase5_project/traces/grpo_vllm_fsdp_4p4t.trace.json.gz",
+    "trace_file_size_bytes": 10608188,
+    "kineto_event_count": 492756,
+    "overlay_event_count": 273,
+    "total_event_count": 493029,
+    "clock_align_source": "clock_anchor",
+    "clock_offset_us": 2401620582063.128,
+    "overlay_tracks": [
+      "DualEngine_Orchestrator",
+      "vLLM_Rollout_GPU0",
+      "vLLM_Rollout_GPU1",
+      "vLLM_Rollout_GPU2",
+      "vLLM_Rollout_GPU3",
+      "FSDP2_Trainer_GPU4",
+      "FSDP2_Trainer_GPU5",
+      "FSDP2_Trainer_GPU6",
+      "FSDP2_Trainer_GPU7",
+      "MCCL_Weight_Refit"
+    ],
+    "verified_gzip_readable": true
+  }
+}
